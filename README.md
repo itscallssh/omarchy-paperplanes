@@ -35,7 +35,7 @@ Click the plane in the bar. Paper Planes asks for your GitHub name (it fills it 
 
 - Names come up as you type: people you've thrown to first, then everyone on GitHub, with their picture. **Tab** or **Enter** picks one.
 - As soon as you've picked someone you can see whether they can catch it: **online**, **has Paper Planes**, or **hasn't installed it yet**. For someone who hasn't, **Copy invite** copies a short note with the one-line install for them to paste. A plane you throw anyway waits 12 hours, so it still lands if they install it today.
-- **Shift+Enter** opens the full sheet, where you pick the paper and write something longer.
+- **Shift+Enter** opens the full sheet, where you pick the paper, write something longer, and press a rubber stamp at the foot of it: a kiss, a laugh, a flower, a heart, or IMPORTANT, THANKS, SECRET. Press it again to lift it off.
 - The first time, the quick throw offers **Add Super+Shift+P**. It adds one line to `~/.config/hypr/bindings.conf`:
   `bindd = SUPER SHIFT, P, Throw a paper plane, exec, omarchy-shell shell toggle io.github.itscallssh.paperplanes`
 

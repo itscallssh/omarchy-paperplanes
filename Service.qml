@@ -5,6 +5,7 @@ import Quickshell.Wayland
 import qs.Commons
 import qs.Commons as Commons
 import "Flight.js" as Flight
+import "Ink.js" as Ink
 
 // Paper Planes. Write a note, fold it, throw it at someone's GitHub name, and
 // it glides onto their desktop and lands at the foot of the screen, where it
@@ -197,7 +198,7 @@ Item {
   }
   function saveInbox() {
     inboxFile.setText(JSON.stringify({ resting: resting.map(function(p) {
-      return { id: p.id, from: p.from, ts: p.ts, text: p.text, paper: p.paper, x: p.x, pose: p.pose, opened: !!p.opened }
+      return { id: p.id, from: p.from, ts: p.ts, text: p.text, paper: p.paper, stamp: p.stamp, x: p.x, pose: p.pose, opened: !!p.opened }
     }) }) + "\n")
   }
   function sanePlane(p) {
@@ -208,6 +209,7 @@ Item {
       id: String(p.id), from: String(p.from), ts: num(p.ts, 0, 4e9, 0),
       text: String(p.text || "").slice(0, 1500),
       paper: Flight.PAPERS[p.paper] ? p.paper : "airmail",
+      stamp: Ink.valid(p.stamp) ? p.stamp : "",
       x: num(p.x, 0, 100000, 400),
       pose: pose ? { pitch: num(pose.pitch, -1, 1, -0.05), yaw: num(pose.yaw, -2, 2, 0), roll: num(pose.roll, -1, 1, 0.2), dir: pose.dir < 0 ? -1 : 1, depth: 1 } : { pitch: -0.05, yaw: 0.3, roll: 0.2, dir: 1, depth: 1 },
       opened: p.opened === true
@@ -328,14 +330,14 @@ Item {
     blockWrites: true
     printErrors: false
   }
-  function send(to, text, paperName) {
+  function send(to, text, paperName, stampName) {
     to = String(to || "").trim().replace(/^@/, "")
     if (!validName(to)) { sendState = "error"; sendError = "baduser"; return false }
     if (!String(text || "").trim()) { sendState = "error"; sendError = "empty"; return false }
     if (sendProc.running) return false
     paper = Flight.PAPERS[paperName] ? paperName : "airmail"
     lastSentTo = to
-    outbox.setText(JSON.stringify({ text: String(text).slice(0, 1500), paper: paper }))
+    outbox.setText(JSON.stringify({ text: String(text).slice(0, 1500), paper: paper, stamp: Ink.valid(stampName) ? stampName : "" }))
     sendState = "sending"
     sendError = ""
     sendProc.command = ["bash", helper, "send", user, to, stateDir + "/outbox.json"]

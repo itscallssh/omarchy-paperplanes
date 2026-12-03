@@ -475,9 +475,8 @@ function inkFor(name) { return name === "night" ? "#e8e4da" : (name === "kraft" 
 
 // A sheet of paper on the desktop: the shadow it casts, the light across
 // it, its grain, a lifted corner, the airmail border if it is airmail
-// paper, and, once it has flown, the creases the folds left in it. stamp
-// ({ line, date }) adds a postage stamp and a postmark.
-function paintSheet(ctx, x, y, w, h, paper, seed, creased, stamp) {
+// paper, and, once it has flown, the creases the folds left in it.
+function paintSheet(ctx, x, y, w, h, paper, seed, creased) {
   var name = PAPERS[paper] ? paper : "airmail"
   var col = hexRgb(PAPERS[name])
   var r = rng("sheet:" + seed)
@@ -590,74 +589,6 @@ function paintSheet(ctx, x, y, w, h, paper, seed, creased, stamp) {
   ctx.strokeStyle = "rgba(0,0,0,0.12)"; ctx.lineWidth = 0.8; ctx.stroke()
   ctx.restore()
 
-  if (stamp) stamp.paper = PAPERS[name]
-  if (stamp) paintStamp(ctx, x + w - w * 0.07 - w * 0.17, y + h * 0.05 + (name === "airmail" ? w * 0.02 : 0), w * 0.17, stamp, r)
-}
-
-// A postage stamp with a paper plane on it, and a postmark across it.
-function paintStamp(ctx, x, y, s, stamp, r) {
-  var h = s * 1.2
-  ctx.save()
-  ctx.translate(x + s / 2, y + h / 2)
-  ctx.rotate((r() - 0.5) * 0.08)
-  ctx.translate(-s / 2, -h / 2)
-  // perforated edge
-  ctx.shadowColor = "rgba(0,0,0,0.18)"; ctx.shadowBlur = 2; ctx.shadowOffsetY = 1
-  ctx.fillStyle = "#fbfaf6"
-  ctx.fillRect(0, 0, s, h)
-  ctx.shadowColor = "transparent"
-  // the perforations show the letter underneath
-  var hole = Math.max(1.2, s * 0.035), gap = hole * 3.2
-  ctx.fillStyle = stamp.paper || "#f3f5f9"
-  for (var px = gap / 2; px < s; px += gap) {
-    ctx.beginPath(); ctx.arc(px, 0, hole, 0, 6.29); ctx.fill()
-    ctx.beginPath(); ctx.arc(px, h, hole, 0, 6.29); ctx.fill()
-  }
-  for (var py = gap / 2; py < h; py += gap) {
-    ctx.beginPath(); ctx.arc(0, py, hole, 0, 6.29); ctx.fill()
-    ctx.beginPath(); ctx.arc(s, py, hole, 0, 6.29); ctx.fill()
-  }
-  // the picture: a plane over a sky
-  var m = s * 0.12
-  var sky = ctx.createLinearGradient(0, m, 0, h - m)
-  sky.addColorStop(0, "#3f6fb5"); sky.addColorStop(1, "#9cc0e6")
-  ctx.fillStyle = sky
-  ctx.fillRect(m, m, s - 2 * m, h - 2 * m)
-  ctx.fillStyle = "rgba(255,255,255,0.85)"
-  ctx.beginPath(); ctx.arc(m + (s - 2 * m) * 0.3, h * 0.66, s * 0.09, 0, 6.29); ctx.arc(m + (s - 2 * m) * 0.42, h * 0.62, s * 0.11, 0, 6.29); ctx.arc(m + (s - 2 * m) * 0.55, h * 0.67, s * 0.08, 0, 6.29); ctx.fill()
-  var cxp = s * 0.55, cyp = h * 0.38, L = s * 0.5
-  ctx.fillStyle = "#ffffff"
-  ctx.beginPath(); ctx.moveTo(cxp + L * 0.5, cyp - L * 0.12); ctx.lineTo(cxp - L * 0.5, cyp - L * 0.05); ctx.lineTo(cxp - L * 0.2, cyp + L * 0.08); ctx.closePath(); ctx.fill()
-  ctx.fillStyle = "#dbe6f3"
-  ctx.beginPath(); ctx.moveTo(cxp + L * 0.5, cyp - L * 0.12); ctx.lineTo(cxp - L * 0.2, cyp + L * 0.08); ctx.lineTo(cxp - L * 0.3, cyp + L * 0.22); ctx.closePath(); ctx.fill()
-  ctx.restore()
-
-  // the postmark: two rings and a date, struck slightly off the stamp
-  ctx.save()
-  var pr = s * 0.42
-  ctx.translate(x - s * 0.08, y + h * 0.62)
-  ctx.rotate(-0.22)
-  ctx.strokeStyle = "rgba(40,40,50,0.55)"
-  ctx.fillStyle = "rgba(40,40,50,0.6)"
-  ctx.lineWidth = Math.max(0.8, s * 0.025)
-  ctx.beginPath(); ctx.arc(0, 0, pr, 0, 6.29); ctx.stroke()
-  ctx.beginPath(); ctx.arc(0, 0, pr * 0.72, 0, 6.29); ctx.stroke()
-  ctx.textAlign = "center"
-  ctx.textBaseline = "middle"
-  ctx.font = "bold " + Math.max(6, Math.round(s * 0.13)) + "px sans-serif"
-  ctx.fillText(String(stamp.date || ""), 0, 0)
-  ctx.font = Math.max(5, Math.round(s * 0.09)) + "px sans-serif"
-  ctx.fillText(String(stamp.line || "PAPER PLANES").slice(0, 18), 0, -pr * 0.86)
-  // wavy cancellation lines
-  for (var wv = 0; wv < 3; wv++) {
-    ctx.beginPath()
-    for (var q = 0; q <= 20; q++) {
-      var xx = pr * 1.05 + q * s * 0.06, yy = -pr * 0.4 + wv * pr * 0.4 + Math.sin(q * 0.9) * s * 0.03
-      if (q === 0) ctx.moveTo(xx, yy); else ctx.lineTo(xx, yy)
-    }
-    ctx.stroke()
-  }
-  ctx.restore()
 }
 
 // A little puff of dust where it touches down.
@@ -689,10 +620,4 @@ function paintDust(ctx, parts, age) {
     ctx.fillStyle = g
     ctx.beginPath(); ctx.arc(x, y, rr, 0, 6.29); ctx.fill()
   }
-}
-
-function postmarkDate(ms) {
-  var d = new Date(ms)
-  var m = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"][d.getMonth()]
-  return (d.getDate() < 10 ? "0" : "") + d.getDate() + " " + m + " " + d.getFullYear()
 }

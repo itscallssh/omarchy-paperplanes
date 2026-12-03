@@ -2,6 +2,7 @@ import QtQuick
 import qs.Commons
 import qs.Commons as Commons
 import "Flight.js" as Flight
+import "Ink.js" as Ink
 
 // A sheet of paper in the middle of the screen. Write to someone by their
 // GitHub name, pick the paper, and throw: the writing settles, the sheet
@@ -18,6 +19,10 @@ Item {
   readonly property var svc: service
   readonly property bool ready: !!svc && svc.linkState === "linked"
   property string paperName: svc ? svc.paper : "airmail"
+  // the rubber stamp pressed at the foot of the letter, if any
+  property string stampName: ""
+  property string stampSeed: ""
+  readonly property real stampSize: Math.round(sheetW * 0.25)
   readonly property color ink: Flight.inkFor(paperName)
   readonly property color inkSoft: Qt.rgba(ink.r, ink.g, ink.b, 0.55)
 
@@ -56,10 +61,19 @@ Item {
     onTriggered: if (root.svc && root.svc.validName(root.toName)) root.svc.lookup(root.toName)
   }
 
+  // press a stamp; pressing the one already there lifts it off
+  function pressStamp(name) {
+    if (folding) return
+    if (name === stampName || !Ink.valid(name)) { inkMark.lift(); return }
+    stampName = name
+    stampSeed = name + ":" + Date.now()
+    inkMark.strike()
+  }
+
   function doThrow() {
     if (!ready || folding || toBlocked) return
     var to = toField.text.trim().replace(/^@/, "")
-    if (!svc.send(to, body.text, paperName)) return
+    if (!svc.send(to, body.text, paperName, stampName)) return
     throwSeed = to + ":" + Date.now()
     folding = true
     foldUp.restart()
@@ -90,6 +104,7 @@ Item {
     }
   }
   function launch() {
+    stampName = ""
     body.text = ""
     root.thrown(width / 2, root.planeY(), paperName, throwSeed)
   }
@@ -122,7 +137,7 @@ Item {
     onPaint: {
       var ctx = getContext("2d")
       ctx.clearRect(0, 0, width, height)
-      Flight.paintSheet(ctx, root.sheetX, root.sheetY, root.sheetW, root.sheetH, root.paperName, "compose", 0, { date: Flight.postmarkDate(Date.now()), line: "PAPER PLANES" })
+      Flight.paintSheet(ctx, root.sheetX, root.sheetY, root.sheetW, root.sheetH, root.paperName, "compose", 0)
     }
     Connections {
       target: root
@@ -168,7 +183,7 @@ Item {
 
       Row {
         id: toRow
-        width: parent.width * 0.74      // the stamp sits top right
+        width: parent.width
         spacing: 6
         Text {
           textFormat: Text.PlainText
@@ -237,7 +252,7 @@ Item {
       WhoLine {
         id: whoLine
         y: (chips.visible ? chips.y + chips.height : rule.y) + 10
-        width: toRow.width             // clear of the stamp
+        width: toRow.width
         lines: 3
         svc: root.svc
         name: root.toName
@@ -249,7 +264,7 @@ Item {
         id: bodyFlick
         y: (whoLine.visible ? whoLine.y + whoLine.height : (chips.visible ? chips.y + chips.height : rule.y)) + 16
         width: parent.width
-        height: footer.y - y - 10
+        height: footer.y - y - 10 - (root.stampName ? inkMark.height * 0.62 : 0)
         contentHeight: body.paintedHeight + 8
         clip: true
         boundsBehavior: Flickable.StopAtBounds
@@ -281,6 +296,20 @@ Item {
             wrapMode: Text.Wrap
           }
         }
+      }
+
+      StampInk {
+        id: inkMark
+        name: root.stampName
+        seed: root.stampSeed
+        paperName: root.paperName
+        size: root.stampSize
+        word: root.svc && Ink.isWord(root.stampName) ? root.svc.strings.t(Ink.wordKey(root.stampName)) : ""
+        interactive: true
+        x: parent.width - width + root.sheetW * 0.03
+        y: footer.y - height + root.stampSize * 0.02
+        onClicked: root.pressStamp(root.stampName)
+        onLifted: root.stampName = ""
       }
 
       Column {
@@ -316,6 +345,54 @@ Item {
               scale: root.paperName === modelData ? 1.12 : 1
               Behavior on scale { NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
               MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.paperName = parent.modelData }
+            }
+          }
+        }
+
+        // the stamps on the desk
+        Flow {
+          width: parent.width
+          spacing: 6
+          Repeater {
+            model: Ink.ORDER
+            Rectangle {
+              id: chip
+              required property var modelData
+              readonly property bool on: root.stampName === modelData
+              readonly property bool word: Ink.isWord(modelData)
+              height: 26
+              width: word ? wordLabel.implicitWidth + 16 : 30
+              radius: 6
+              color: on ? Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.12) : (chipMouse.containsMouse ? Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.06) : "transparent")
+              border.width: 1
+              border.color: on ? Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.45) : Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.14)
+              Behavior on color { ColorAnimation { duration: Style.duration(120) } }
+              Text {
+                id: wordLabel
+                visible: chip.word
+                anchors.centerIn: parent
+                textFormat: Text.PlainText
+                text: root.svc ? root.svc.strings.t(Ink.wordKey(chip.modelData)) : ""
+                color: Ink.inkCss(chip.modelData, root.paperName)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                font.letterSpacing: 0.6
+              }
+              Canvas {
+                id: chipIcon
+                visible: !chip.word
+                anchors.centerIn: parent
+                width: 22; height: 22
+                renderStrategy: Canvas.Cooperative
+                onPaint: {
+                  var ctx = getContext("2d")
+                  ctx.clearRect(0, 0, width, height)
+                  Ink.paint(ctx, width / 2, height / 2, 17, chip.modelData, { paper: root.paperName, clean: true })
+                }
+                Connections { target: root; function onPaperNameChanged() { chipIcon.requestPaint() } }
+              }
+              MouseArea { id: chipMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.pressStamp(chip.modelData) }
             }
           }
         }
@@ -366,7 +443,7 @@ Item {
       spacing: 14
 
       Text {
-        width: parent.width * 0.74
+        width: parent.width
         textFormat: Text.PlainText
         text: root.svc ? root.svc.strings.t("setup.title") : ""
         color: root.ink
@@ -375,7 +452,7 @@ Item {
         font.bold: true
       }
       Text {
-        width: parent.width * 0.74
+        width: parent.width
         wrapMode: Text.Wrap
         textFormat: Text.PlainText
         text: root.svc ? root.svc.strings.t("setup.intro") : ""

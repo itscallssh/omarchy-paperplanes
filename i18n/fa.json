@@ -74,5 +74,8 @@
   "quick.hint": "‎@اسم و حرفی که می‌خوای بزنی",
   "quick.keys": "Enter پرتاب  ·  Tab تکمیل  ·  Shift+Enter صفحهٔ کامل  ·  Esc بستن",
   "quick.bind": "افزودن Super+Shift+P",
-  "tooltip.copied": "دعوت‌نامه کپی شد. برای دوستت بفرستش."
+  "tooltip.copied": "دعوت‌نامه کپی شد. برای دوستت بفرستش.",
+  "stamp.important": "مهم",
+  "stamp.thanks": "ممنون",
+  "stamp.secret": "محرمانه"
 }

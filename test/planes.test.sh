@@ -12,12 +12,16 @@ as bob setup > "$tmp/gh/bob.keys"
 as carol setup > /dev/null
 [[ "$(as alice check alice)" == linked ]]
 [[ "$(as alice check bob)" == unlinked ]]
-printf '%s' '{"text":"سلام <img src=x> hi","paper":"rose"}' > "$tmp/n.json"
+printf '%s' '{"text":"سلام <img src=x> hi","paper":"rose","stamp":"kiss"}' > "$tmp/n.json"
 sealed="$(as alice pack alice bob "$tmp/n.json")"
 out="$(printf '%s' "$sealed" | as bob unpack bob)"
 [[ "$(jq -r .from <<<"$out")" == alice ]]
 [[ "$(jq -r .text <<<"$out")" == "سلام <img src=x> hi" ]]
 [[ "$(jq -r .paper <<<"$out")" == rose ]]
+[[ "$(jq -r .stamp <<<"$out")" == kiss ]]
+# a stamp that isn't a plain name doesn't survive the trip
+printf '%s' '{"text":"x","stamp":"<b>KISS</b>"}' > "$tmp/s.json"
+[[ "$(as alice pack alice bob "$tmp/s.json" | as bob unpack bob | jq -r .stamp)" == "" ]]
 [[ "$(jq -r .event <<<"$out")" == plane ]]
 ref="$(jq -r .id <<<"$out")"
 # a receipt goes back, and only real states for real ids are accepted

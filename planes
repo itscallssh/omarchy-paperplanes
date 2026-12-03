@@ -118,7 +118,8 @@ pack() {
      else
        {v: 1, kind: "note", id: $id, from: $from, to: $to, ts: $ts,
         text: ((.text // "") | tostring | .[0:$max]),
-        paper: ((.paper // "airmail") | tostring | .[0:16])}
+        paper: ((.paper // "airmail") | tostring | .[0:16]),
+        stamp: ((.stamp // "") | tostring | if test("^[a-z]{1,16}$") then . else "" end)}
      end' "$file" > "$tmp/note.json" 2>/dev/null || die "badnote" 2
   printf '%s' "$id" > "$STATE/.lastid"
   ssh-keygen -Y sign -q -f "$KEY" -n "$NS" "$tmp/note.json" >/dev/null 2>&1 </dev/null || die "sign" 1
@@ -169,7 +170,7 @@ unpack() {
     jq -c 'select((.ref | tostring | test("^[0-9a-f]{8,64}$")) and (.state == "landed" or .state == "opened"))
            | {event: "ack", id, from, ts, ref, state}' "$tmp/note.json"
   else
-    jq -c '{event: "plane", id, from, ts, text: ((.text // "") | tostring | .[0:1500]), paper: ((.paper // "airmail") | tostring | .[0:16])}' "$tmp/note.json"
+    jq -c '{event: "plane", id, from, ts, text: ((.text // "") | tostring | .[0:1500]), paper: ((.paper // "airmail") | tostring | .[0:16]), stamp: ((.stamp // "") | tostring | if test("^[a-z]{1,16}$") then . else "" end)}' "$tmp/note.json"
   fi
 }
 

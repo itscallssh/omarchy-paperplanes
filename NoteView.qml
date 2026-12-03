@@ -2,6 +2,7 @@ import QtQuick
 import qs.Commons
 import qs.Commons as Commons
 import "Flight.js" as Flight
+import "Ink.js" as Ink
 
 // A plane you clicked: it lifts off the floor, unfolds in the air, and lies
 // open in front of you with its creases still in it. Keep it and it folds
@@ -27,6 +28,7 @@ Item {
 
   readonly property string paperName: shownPlane ? shownPlane.paper : "airmail"
   readonly property color ink: Flight.inkFor(paperName)
+  readonly property string stampName: shownPlane && Ink.valid(shownPlane.stamp) ? shownPlane.stamp : ""
 
   readonly property real sheetH: Math.round(Math.min(640, height * 0.64))
   readonly property real sheetW: Math.round(sheetH * 0.714)
@@ -112,7 +114,7 @@ Item {
         var dy = root.away * root.height * 0.25
         ctx.translate(root.sheetX + root.sheetW / 2, root.sheetY + root.sheetH / 2 + dy)
         ctx.rotate(root.away * 0.25)
-        Flight.paintSheet(ctx, -root.sheetW / 2, -root.sheetH / 2, root.sheetW, root.sheetH, p.paper, p.id, 1, { date: Flight.postmarkDate(p.ts * 1000), line: ("@" + p.from).toUpperCase() })
+        Flight.paintSheet(ctx, -root.sheetW / 2, -root.sheetH / 2, root.sheetW, root.sheetH, p.paper, p.id, 1)
         ctx.restore()
       }
     }
@@ -139,7 +141,7 @@ Item {
 
     Text {
       id: fromLine
-      width: parent.width * 0.7       // the stamp sits top right
+      width: parent.width
       textFormat: Text.PlainText
       elide: Text.ElideRight
       text: root.shownPlane ? "@" + root.shownPlane.from : ""
@@ -164,7 +166,7 @@ Item {
       anchors.top: whenLine.bottom
       anchors.topMargin: 18
       anchors.bottom: buttons.top
-      anchors.bottomMargin: 14
+      anchors.bottomMargin: root.stampName ? stampMark.height * 0.62 + 6 : 14
       width: parent.width
       contentHeight: bodyText.paintedHeight
       clip: true
@@ -182,6 +184,18 @@ Item {
         font.family: Style.font.family
         font.pixelSize: Style.font.body + 5
       }
+    }
+
+    // the sender's stamp, pressed at the foot of the letter
+    StampInk {
+      id: stampMark
+      name: root.stampName
+      seed: root.shownPlane ? root.shownPlane.id : ""
+      paperName: root.paperName
+      size: Math.round(root.sheetW * 0.25)
+      word: root.svc && Ink.isWord(root.stampName) ? root.svc.strings.t(Ink.wordKey(root.stampName)) : ""
+      x: parent.width - width + root.sheetW * 0.03
+      y: buttons.y - height + size * 0.04
     }
 
     Flow {
