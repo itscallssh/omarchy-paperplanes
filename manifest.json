@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.itscallssh.paperplanes",
   "name": "Paper Planes",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "author": "itscallssh",
   "license": "MIT",
   "description": "Write a note on airmail paper, fold it into a paper plane, and throw it at anyone's GitHub name. It glides across their screen, touches down at the foot of their desktop in a puff of dust, skids to a stop and waits there until they open it. Sign in with GitHub once (gist permission only); planes are sealed to your friend's plane keys and signed by yours, and you get a notification when yours lands and when it's opened.",

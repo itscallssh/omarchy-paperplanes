@@ -21,6 +21,8 @@ Item {
   property alias field: input
   readonly property string paperName: svc ? svc.paper : "airmail"
   readonly property color ink: paperName === "night" ? "#ecebe6" : "#2b2b2b"
+  // airmail blue, or a pale blue on night paper
+  readonly property color accentInk: paperName === "night" ? "#9db4ff" : "#2c4a9a"
 
   // "@name message" → name, message, and whether the name is finished
   readonly property var parsed: {
@@ -95,14 +97,14 @@ Item {
   Rectangle {
     anchors.fill: parent
     color: "black"
-    opacity: 0.22 * root.shown * (1 - root.launchT)
+    opacity: 0.42 * root.shown * (1 - root.launchT)
     MouseArea { anchors.fill: parent; onClicked: root.dismissed() }
   }
 
   Item {
     id: strip
     width: Math.min(parent.width * 0.86, 680)
-    height: 66
+    height: 72
     x: (parent.width - width) / 2 + shakeX
     y: parent.height * 0.26 - (1 - root.shown) * 18
     opacity: root.shown * (1 - root.launchT)
@@ -131,21 +133,38 @@ Item {
     }
     MouseArea { anchors.fill: parent }
 
-    Text {
+    // a little postmark-round badge with the plane in it
+    Rectangle {
       id: glyph
       anchors.left: parent.left
-      anchors.leftMargin: 22
+      anchors.leftMargin: 20
       anchors.verticalCenter: parent.verticalCenter
-      textFormat: Text.PlainText
-      text: "\u{F048A}"
-      color: Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.55)
-      font.family: Style.font.family
-      font.pixelSize: 22
-      rotation: -12
+      width: 38; height: 38; radius: 19
+      color: Qt.rgba(root.accentInk.r, root.accentInk.g, root.accentInk.b, input.activeFocus ? 0.12 : 0.07)
+      border.width: 1.5
+      border.color: Qt.rgba(root.accentInk.r, root.accentInk.g, root.accentInk.b, 0.45)
+      Text {
+        anchors.centerIn: parent
+        anchors.horizontalCenterOffset: 1
+        textFormat: Text.PlainText
+        text: "\u{F048A}"
+        color: root.accentInk
+        font.family: Style.font.family
+        font.pixelSize: 19
+        rotation: -18
+      }
+    }
+    Rectangle {
+      id: rule
+      anchors.left: glyph.right
+      anchors.leftMargin: 14
+      anchors.verticalCenter: parent.verticalCenter
+      width: 1; height: 30
+      color: Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.14)
     }
     TextInput {
       id: input
-      anchors.left: glyph.right
+      anchors.left: rule.right
       anchors.leftMargin: 14
       anchors.right: parent.right
       anchors.rightMargin: 22
@@ -155,7 +174,7 @@ Item {
       color: root.ink
       selectionColor: Qt.rgba(0.2, 0.4, 0.8, 0.35)
       font.family: Style.font.family
-      font.pixelSize: Style.font.body + 6
+      font.pixelSize: Style.font.body + 5
       maximumLength: 1540
       Keys.onPressed: function(event) {
         var enter = event.key === Qt.Key_Return || event.key === Qt.Key_Enter
@@ -167,14 +186,27 @@ Item {
         else if (event.key === Qt.Key_Down && root.picking) { root.pick = Math.min(root.pick + 1, root.svc.suggestions.length - 1); event.accepted = true }
         else if (event.key === Qt.Key_Up && root.picking) { root.pick = Math.max(0, root.pick - 1); event.accepted = true }
       }
-      Text {
+      // the placeholder: the name part in the airmail ink, the rest pale
+      Row {
         visible: !input.text
-        textFormat: Text.PlainText
-        text: root.svc ? root.svc.strings.t("quick.hint") : ""
-        color: Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.32)
-        font: input.font
         width: input.width
-        elide: Text.ElideRight
+        clip: true
+        spacing: 0
+        Text {
+          textFormat: Text.PlainText
+          text: root.svc ? root.svc.strings.t("quick.hint.name") : ""
+          color: Qt.rgba(root.accentInk.r, root.accentInk.g, root.accentInk.b, 0.7)
+          font.family: input.font.family
+          font.pixelSize: input.font.pixelSize
+          font.bold: true
+        }
+        Text {
+          textFormat: Text.PlainText
+          text: root.svc ? root.svc.strings.t("quick.hint.rest") : ""
+          color: Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.36)
+          font.family: input.font.family
+          font.pixelSize: input.font.pixelSize
+        }
       }
     }
   }
@@ -272,29 +304,67 @@ Item {
     }
   }
 
-  // keys, and the shortcut
-  Row {
+  // keys, and the shortcut, on a card of their own so they read over any window
+  Rectangle {
+    id: keys
     anchors.horizontalCenter: strip.horizontalCenter
-    y: strip.y - 28
-    spacing: 14
-    opacity: 0.85 * root.shown * (1 - root.launchT)
-    Text {
-      anchors.verticalCenter: parent.verticalCenter
-      textFormat: Text.PlainText
-      text: root.svc ? root.svc.strings.t("quick.keys") : ""
-      color: "white"
-      font.family: Style.font.family
-      font.pixelSize: Style.font.caption
-    }
-    Rectangle {
-      visible: !!root.svc && root.svc.bindState === "unbound"
-      anchors.verticalCenter: parent.verticalCenter
-      height: bindLabel.implicitHeight + 8
-      width: bindLabel.implicitWidth + 16
-      radius: height / 2
-      color: Qt.rgba(1, 1, 1, 0.18)
-      Text { id: bindLabel; anchors.centerIn: parent; textFormat: Text.PlainText; text: root.svc ? root.svc.strings.t("quick.bind") : ""; color: "white"; font.family: Style.font.family; font.pixelSize: Style.font.caption; font.bold: true }
-      MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.svc.bindKey() }
+    y: strip.y - height - 12
+    width: keyRow.implicitWidth + 24
+    height: keyRow.implicitHeight + 14
+    radius: height / 2
+    color: Qt.rgba(Commons.Color.popups.background.r, Commons.Color.popups.background.g, Commons.Color.popups.background.b, 0.94)
+    border.width: 1
+    border.color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.1)
+    opacity: root.shown * (1 - root.launchT)
+    Row {
+      id: keyRow
+      anchors.centerIn: parent
+      spacing: 16
+      Repeater {
+        model: [["Enter", "key.throw"], ["Tab", "key.complete"], ["\u21E7 Enter", "key.full"], ["Esc", "key.close"]]
+        Row {
+          required property var modelData
+          spacing: 6
+          anchors.verticalCenter: parent.verticalCenter
+          Rectangle {
+            anchors.verticalCenter: parent.verticalCenter
+            height: capText.implicitHeight + 4
+            width: capText.implicitWidth + 10
+            radius: 4
+            color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.08)
+            border.width: 1
+            border.color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.22)
+            Text {
+              id: capText
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: parent.parent.modelData[0]
+              color: Commons.Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption - 1
+              font.bold: true
+            }
+          }
+          Text {
+            anchors.verticalCenter: parent.verticalCenter
+            textFormat: Text.PlainText
+            text: root.svc ? root.svc.strings.t(parent.modelData[1]) : ""
+            color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.7)
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+          }
+        }
+      }
+      Rectangle {
+        visible: !!root.svc && root.svc.bindState === "unbound"
+        anchors.verticalCenter: parent.verticalCenter
+        height: bindLabel.implicitHeight + 8
+        width: bindLabel.implicitWidth + 16
+        radius: height / 2
+        color: bindMouse.containsMouse ? Commons.Color.accent : Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.85)
+        Text { id: bindLabel; anchors.centerIn: parent; textFormat: Text.PlainText; text: root.svc ? root.svc.strings.t("quick.bind") : ""; color: Commons.Color.popups.background; font.family: Style.font.family; font.pixelSize: Style.font.caption; font.bold: true }
+        MouseArea { id: bindMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.svc.bindKey() }
+      }
     }
   }
 }
