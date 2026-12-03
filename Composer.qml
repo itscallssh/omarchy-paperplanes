@@ -17,7 +17,8 @@ Item {
   signal dismissed()
 
   readonly property var svc: service
-  readonly property bool ready: !!svc && svc.linkState === "linked"
+  // offline with a name still writes: the plane says so if it can't leave
+  readonly property bool ready: !!svc && (svc.linkState === "linked" || (svc.linkState === "offline" && svc.validName(svc.user)))
   property string paperName: svc ? svc.paper : "airmail"
   // the rubber stamp pressed at the foot of the letter, if any
   property string stampName: ""
@@ -42,9 +43,15 @@ Item {
     if (active) {
       fold = 0; folding = false; shown = 0; showIn.restart()
       toField.text = svc && svc.composerTo ? svc.composerTo : ""
-      Qt.callLater(function() { (toField.text ? body : toField).forceActiveFocus() })
+      Qt.callLater(root.focusFirst)
     }
   }
+  function focusFirst() {
+    if (!ready) setupPage.forceActiveFocus()
+    else (toField.text ? body : toField).forceActiveFocus()
+  }
+  // signed in while the sheet is open: straight on to writing
+  onReadyChanged: if (active) Qt.callLater(focusFirst)
   NumberAnimation { id: showIn; target: root; property: "shown"; from: 0; to: 1; duration: Style.duration(220); easing.type: Easing.OutCubic }
 
   // the quick throw hands over what you'd typed
@@ -54,7 +61,7 @@ Item {
   }
   readonly property string toName: toField.text.trim().replace(/^@/, "")
   readonly property var toInfo: svc && svc.validName(toName) ? svc.person(toName) : null
-  readonly property bool toBlocked: !!toInfo && (toInfo.state === "nouser" || toInfo.state === "nokeys")
+  readonly property bool toBlocked: !!toInfo && (toInfo.state === "nouser" || toInfo.state === "noplanes")
   Timer {
     id: lookupDelay
     interval: 450
@@ -436,69 +443,159 @@ Item {
       }
     }
 
-    // ---- first time: who are you on GitHub
+    // ---- first time: sign in with GitHub
     Column {
+      id: setupPage
       anchors.fill: parent
       visible: !root.ready
       spacing: 14
+      focus: visible
+
+      // checking | signin | starting | code | error | missing
+      readonly property string step: {
+        var s = root.svc
+        if (!s) return "checking"
+        if (s.linkState === "missing") return "missing"
+        if (s.loginState === "code") return "code"
+        if (s.loginState === "starting") return "starting"
+        if (s.loginState === "error") return "error"
+        if (s.linkState === "checking") return "checking"
+        if (s.linkState === "offline") return "offline"
+        return "signin"
+      }
+      function t(k) { return root.svc ? root.svc.strings.t(k) : "" }
+      function act(a) {
+        var s = root.svc
+        if (!s) return
+        if (a === "login") s.login()
+        else if (a === "retry") s.retry()
+        else if (a === "open") s.openLogin()
+        else if (a === "copy") s.copyCode()
+        else if (a === "cancel") s.cancelLogin()
+      }
+      readonly property var actions: {
+        var st = step
+        if (st === "signin") return [["login", "setup.signIn"]]
+        if (st === "starting") return [["cancel", "setup.cancel"]]
+        if (st === "code") return [["open", "setup.openAgain"], ["copy", "setup.copyCode"], ["cancel", "setup.cancel"]]
+        if (st === "error" || st === "offline" || st === "missing") return [["retry", "setup.retry"]]
+        return []
+      }
+      Keys.onReturnPressed: if (actions.length) act(actions[0][0])
+      Keys.onEnterPressed: if (actions.length) act(actions[0][0])
+      Keys.onEscapePressed: {
+        if (step === "code" || step === "starting") root.svc.cancelLogin()
+        else root.dismissed()
+      }
 
       Text {
         width: parent.width
         textFormat: Text.PlainText
-        text: root.svc ? root.svc.strings.t("setup.title") : ""
+        text: setupPage.t("setup.title")
         color: root.ink
         font.family: Style.font.family
         font.pixelSize: Style.font.subtitle + 8
         font.bold: true
       }
+
+      // why you are here again, when it is not the first time
       Text {
         width: parent.width
         wrapMode: Text.Wrap
         textFormat: Text.PlainText
-        text: root.svc ? root.svc.strings.t("setup.intro") : ""
-        color: root.inkSoft
+        visible: text !== "" && (setupPage.step === "signin" || setupPage.step === "error")
+        color: root.ink
         font.family: Style.font.family
-        font.pixelSize: Style.font.body + 1
+        font.pixelSize: Style.font.body
         lineHeight: 1.2
-      }
-      Row {
-        width: parent.width
-        spacing: 6
-        Text { textFormat: Text.PlainText; text: "@"; color: root.ink; font.family: Style.font.family; font.pixelSize: Style.font.body + 6; anchors.baseline: userField.baseline }
-        TextInput {
-          id: userField
-          width: parent.width - 120
-          text: root.svc ? root.svc.user : ""
-          color: root.ink
-          font.family: Style.font.family
-          font.pixelSize: Style.font.body + 6
-          font.bold: true
-          maximumLength: 39
-          validator: RegularExpressionValidator { regularExpression: /[A-Za-z0-9-]{0,39}/ }
-          Keys.onReturnPressed: root.svc.setUser(text)
-          Keys.onEscapePressed: root.dismissed()
-          Text { visible: !userField.text; textFormat: Text.PlainText; text: root.svc ? root.svc.strings.t("setup.userHint") : ""; color: Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.3); font: userField.font }
+        text: {
+          var s = root.svc
+          if (!s) return ""
+          if (s.signedOutReason === "revoked") return setupPage.t("setup.revoked")
+          if (s.signedOutReason === "noscope") return setupPage.t("setup.error.noscope")
+          if (s.migrating) return setupPage.t("setup.migrate")
+          return ""
         }
       }
-      Rectangle { width: parent.width; height: 1; color: Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.18) }
 
       Text {
         width: parent.width
         wrapMode: Text.Wrap
         textFormat: Text.PlainText
+        visible: setupPage.step === "signin" || setupPage.step === "starting" || setupPage.step === "error"
+        text: setupPage.t("setup.intro")
+        color: root.inkSoft
+        font.family: Style.font.family
+        font.pixelSize: Style.font.body + 1
+        lineHeight: 1.2
+      }
+
+      // ---- the code to type on GitHub
+      Text {
+        width: parent.width
+        wrapMode: Text.Wrap
+        textFormat: Text.PlainText
+        visible: setupPage.step === "code"
+        text: setupPage.t("setup.codeIntro")
+        color: root.inkSoft
+        font.family: Style.font.family
+        font.pixelSize: Style.font.body + 1
+        lineHeight: 1.2
+      }
+      Rectangle {
+        visible: setupPage.step === "code"
+        width: parent.width
+        height: codeText.implicitHeight + 26
+        radius: 10
+        color: Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.06)
+        border.width: 1
+        border.color: Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.22)
+        Text {
+          id: codeText
+          anchors.centerIn: parent
+          textFormat: Text.PlainText
+          // a code reads left to right in every language
+          text: root.svc ? "\u2066" + root.svc.loginCode + "\u2069" : ""
+          color: root.ink
+          font.family: "monospace"
+          font.pixelSize: Math.round(Math.min(root.sheetW * 0.1, Style.font.subtitle + 22))
+          font.bold: true
+          font.letterSpacing: 3
+        }
+        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: setupPage.act("copy") }
+      }
+      Text {
+        width: parent.width
+        wrapMode: Text.Wrap
+        textFormat: Text.PlainText
+        visible: setupPage.step === "code"
+        text: setupPage.t(root.svc && root.svc.codeCopied ? "setup.copied" : "setup.waiting")
+        color: root.svc && root.svc.codeCopied ? "#2f8a55" : root.inkSoft
+        font.family: Style.font.family
+        font.pixelSize: Style.font.body
+        lineHeight: 1.2
+      }
+
+      // ---- what is happening, or what went wrong
+      Text {
+        width: parent.width
+        wrapMode: Text.Wrap
+        textFormat: Text.PlainText
         visible: text !== ""
-        color: root.svc && (root.svc.linkState === "offline" || root.svc.linkState === "missing" || root.svc.linkError) ? "#b3261e" : root.inkSoft
+        readonly property bool bad: setupPage.step === "error" || setupPage.step === "missing" || setupPage.step === "offline"
+        color: bad ? "#b3261e" : root.inkSoft
         font.family: Style.font.family
         font.pixelSize: Style.font.body
         lineHeight: 1.2
         text: {
-          if (!root.svc) return ""
-          var st = root.svc.linkState
-          if (root.svc.linkError) return root.svc.strings.t("setup.linkFailed")
-          if (st === "checking") return root.svc.strings.t("setup.checking")
-          if (st === "unlinked") return root.svc.strings.t("setup.unlinked")
-          if (st === "offline") return root.svc.strings.t("setup.offline")
-          if (st === "missing") return root.svc.strings.t("setup.missing").split("%tool").join(root.svc.missingTool)
+          var s = root.svc
+          if (!s) return ""
+          var st = setupPage.step
+          if (st === "checking") return setupPage.t("setup.checking")
+          if (st === "starting") return setupPage.t("setup.starting")
+          if (st === "error") return setupPage.t("setup.error." + s.loginError)
+          if (st === "offline") return setupPage.t("setup.error.offline")
+          if (st === "missing") return setupPage.t("setup.missing").split("%tool").join(s.missingTool)
           return ""
         }
       }
@@ -507,45 +604,47 @@ Item {
         width: parent.width
         spacing: 8
         Repeater {
-          model: {
-            if (!root.svc) return []
-            var st = root.svc.linkState
-            if (st === "unlinked") return [["link", "setup.addWithGh"], ["copy", "setup.copyKey"], ["open", "setup.openGitHub"], ["check", "setup.recheck"]]
-            if (st === "offline" || st === "missing") return [["check", "setup.retry"]]
-            if (st === "checking") return []
-            return [["user", "setup.continue"]]
-          }
+          model: setupPage.actions
           Rectangle {
             required property var modelData
             required property int index
-            height: bl.implicitHeight + 12
-            width: bl.implicitWidth + 22
+            height: bl.implicitHeight + (index === 0 ? 16 : 12)
+            width: bl.implicitWidth + (index === 0 ? 30 : 22)
             radius: height / 2
-            color: index === 0 ? root.ink : Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.08)
+            color: index === 0 ? root.ink : Qt.rgba(root.ink.r, root.ink.g, root.ink.b, bm.containsMouse ? 0.14 : 0.08)
+            Behavior on color { ColorAnimation { duration: Style.duration(120) } }
             Text {
               id: bl
               anchors.centerIn: parent
               textFormat: Text.PlainText
-              text: root.svc ? root.svc.strings.t(parent.modelData[1]) : ""
+              text: setupPage.t(parent.modelData[1])
               color: parent.index === 0 ? Flight.paperColor(root.paperName) : root.ink
               font.family: Style.font.family
-              font.pixelSize: Style.font.body
+              font.pixelSize: Style.font.body + (parent.index === 0 ? 1 : 0)
               font.bold: parent.index === 0
             }
             MouseArea {
+              id: bm
               anchors.fill: parent
+              hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
-              onClicked: {
-                var a = parent.modelData[0]
-                if (a === "user") root.svc.setUser(userField.text)
-                else if (a === "link") root.svc.link()
-                else if (a === "copy") root.svc.copyKey()
-                else if (a === "open") { root.svc.copyKey(); root.svc.openGitHubKeys() }
-                else if (a === "check") { root.svc.linkError = ""; root.svc.check() }
-              }
+              onClicked: setupPage.act(parent.modelData[0])
             }
           }
         }
+      }
+
+      // what signing in lets Paper Planes do, and what it never touches
+      Text {
+        width: parent.width
+        wrapMode: Text.Wrap
+        textFormat: Text.PlainText
+        visible: setupPage.step === "signin" || setupPage.step === "error"
+        text: setupPage.t("setup.privacy")
+        color: Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.5)
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption
+        lineHeight: 1.25
       }
     }
   }

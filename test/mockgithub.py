@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+# A tiny stand-in for the parts of GitHub Paper Planes talks to: the device
+# sign-in, /user, gists, raw gist files. For test/planes.test.sh only.
+# Usage: mockgithub.py PORTFILE   (writes the port it listens on)
+import json, sys, threading, secrets, re
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlparse, parse_qs
+
+CLIENT_ID = "Ov23liYpVGDBTsqfRTVw"
+lock = threading.Lock()
+users = set()          # lowercase logins that exist
+tokens = {}            # token -> {"user": login, "scopes": "gist"}
+gists = {}             # id -> {"owner", "list_for", "files": {name: content}, "public", "raw_url"?}
+devices = {}           # device_code -> polls
+next_login = ["alice"]
+limit = [False]        # answer every API call with GitHub's rate-limit 403 # who approves the next device sign-in ("!denied", "!expired", "!slow")
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+
+    def send(self, code, obj=None, headers=None):
+        body = b"" if obj is None else (obj if isinstance(obj, bytes) else json.dumps(obj).encode())
+        self.send_response(code)
+        for k, v in (headers or {}).items(): self.send_header(k, v)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def base(self): return "http://%s" % self.headers.get("Host")
+    def body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(n) if n else b""
+    def who(self):
+        a = self.headers.get("Authorization", "")
+        m = re.match(r"^Bearer (\S+)$", a)
+        return tokens.get(m.group(1)) if m else None
+
+    def gist_json(self, gid, g, content=False):
+        files = {}
+        for name, c in g["files"].items():
+            f = {"filename": name, "raw_url": g.get("raw_url") or "%s/raw/%s/%s/raw/%s" % (self.base(), g["owner"], gid, name)}
+            if content: f["content"] = c
+            files[name] = f
+        return {"id": gid, "public": g["public"], "owner": {"login": g["owner"]}, "files": files}
+
+    def do_GET(self):
+        u = urlparse(self.path); p = u.path
+        if limit[0] and not p.startswith("/_"):
+            return self.send(403, {"message": "API rate limit exceeded"}, {"X-RateLimit-Remaining": "0"})
+        with lock:
+            if p == "/user":
+                t = self.who()
+                if not t: return self.send(401, {"message": "Bad credentials"})
+                return self.send(200, {"login": t["user"]}, {"X-OAuth-Scopes": t["scopes"]})
+            if p == "/gists":
+                t = self.who()
+                if not t: return self.send(401, {"message": "Requires authentication"})
+                mine = [self.gist_json(i, g) for i, g in gists.items() if g["owner"].lower() == t["user"].lower()]
+                return self.send(200, mine)
+            m = re.match(r"^/gists/([0-9a-f]+)$", p)
+            if m:
+                g = gists.get(m.group(1))
+                if not g: return self.send(404, {"message": "Not Found"})
+                return self.send(200, self.gist_json(m.group(1), g, True))
+            m = re.match(r"^/users/([^/]+)/gists$", p)
+            if m:
+                name = m.group(1).lower()
+                if name not in users: return self.send(404, {"message": "Not Found"})
+                lst = [self.gist_json(i, g) for i, g in gists.items() if g["public"] and g.get("list_for", g["owner"]).lower() == name]
+                return self.send(200, lst)
+            m = re.match(r"^/raw/([^/]+)/([0-9a-f]+)/raw/(.+)$", p)
+            if m:
+                g = gists.get(m.group(2))
+                if not g or m.group(3) not in g["files"]: return self.send(404, b"404")
+                return self.send(200, g["files"][m.group(3)].encode())
+            m = re.match(r"^/_count/([^/]+)$", p)
+            if m:
+                n = sum(1 for g in gists.values() if g["owner"].lower() == m.group(1).lower() and "paperplanes.json" in g["files"])
+                return self.send(200, {"count": n})
+        self.send(404, {"message": "Not Found"})
+
+    def do_POST(self):
+        p = urlparse(self.path).path; raw = self.body()
+        with lock:
+            if p == "/login/device/code":
+                f = parse_qs(raw.decode())
+                if f.get("client_id") != [CLIENT_ID] or f.get("scope") != ["gist"]:
+                    return self.send(200, {"error": "unauthorized_client"})
+                dc = secrets.token_hex(16)
+                devices[dc] = 0
+                return self.send(200, {"device_code": dc, "user_code": "WDJB-MJHT", "verification_uri": self.base() + "/login/device", "expires_in": 900, "interval": 0})
+            if p == "/login/oauth/access_token":
+                f = parse_qs(raw.decode())
+                dc = (f.get("device_code") or [""])[0]
+                if f.get("client_id") != [CLIENT_ID] or dc not in devices or f.get("grant_type") != ["urn:ietf:params:oauth:grant-type:device_code"]:
+                    return self.send(200, {"error": "incorrect_device_code"})
+                devices[dc] += 1
+                if devices[dc] < 2: return self.send(200, {"error": "authorization_pending"})
+                who = next_login[0]
+                if who == "!denied": return self.send(200, {"error": "access_denied"})
+                if who == "!expired": return self.send(200, {"error": "expired_token"})
+                if who == "!noscope":
+                    t = "gho_" + secrets.token_hex(18); tokens[t] = {"user": "nobody", "scopes": ""}
+                    return self.send(200, {"access_token": t, "token_type": "bearer", "scope": ""})
+                t = "gho_" + secrets.token_hex(18)
+                tokens[t] = {"user": who, "scopes": "gist"}
+                users.add(who.lower())
+                return self.send(200, {"access_token": t, "token_type": "bearer", "scope": "gist"})
+            if p == "/gists":
+                t = self.who()
+                if not t or "gist" not in t["scopes"].split(", "): return self.send(404 if t else 401, {"message": "Not Found"})
+                b = json.loads(raw)
+                gid = secrets.token_hex(16)
+                gists[gid] = {"owner": t["user"], "public": bool(b.get("public")), "files": {k: v["content"] for k, v in b["files"].items()}}
+                return self.send(201, self.gist_json(gid, gists[gid], True))
+            # test controls
+            if p == "/_limit": limit[0] = raw.decode().strip() == "on"; return self.send(200, {})
+            if p == "/_next": next_login[0] = raw.decode().strip(); return self.send(200, {})
+            if p == "/_user": users.add(raw.decode().strip().lower()); return self.send(200, {})
+            if p == "/_token":
+                b = json.loads(raw); tokens[b["token"]] = {"user": b["user"], "scopes": b["scopes"]}; users.add(b["user"].lower())
+                return self.send(200, {})
+            if p == "/_inject":
+                b = json.loads(raw); gid = secrets.token_hex(16)
+                gists[gid] = {"owner": b["owner"], "list_for": b["list_for"], "public": True, "files": {"paperplanes.json": b["content"]}}
+                if b.get("raw_url"): gists[gid]["raw_url"] = b["raw_url"].replace("{id}", gid)
+                users.add(b["list_for"].lower())
+                return self.send(200, {"id": gid})
+        self.send(404, {"message": "Not Found"})
+
+    def do_PATCH(self):
+        m = re.match(r"^/gists/([0-9a-f]+)$", urlparse(self.path).path); raw = self.body()
+        with lock:
+            t = self.who(); g = gists.get(m.group(1)) if m else None
+            if not t: return self.send(401, {"message": "Requires authentication"})
+            if not g or g["owner"].lower() != t["user"].lower() or "gist" not in t["scopes"].split(", "): return self.send(404, {"message": "Not Found"})
+            b = json.loads(raw)
+            for k, v in b.get("files", {}).items(): g["files"][k] = v["content"]
+            return self.send(200, self.gist_json(m.group(1), g, True))
+
+    def do_DELETE(self):
+        m = re.match(r"^/gists/([0-9a-f]+)$", urlparse(self.path).path)
+        with lock:
+            t = self.who(); g = gists.get(m.group(1)) if m else None
+            if not t: return self.send(401, {"message": "Requires authentication"})
+            if not g or g["owner"].lower() != t["user"].lower(): return self.send(404, {"message": "Not Found"})
+            del gists[m.group(1)]
+            self.send_response(204); self.end_headers()
+
+s = ThreadingHTTPServer(("127.0.0.1", 0), H)
+open(sys.argv[1], "w").write(str(s.server_address[1]))
+s.serve_forever()

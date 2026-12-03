@@ -3,8 +3,9 @@ import QtQuick.Effects
 import qs.Commons
 import qs.Commons as Commons
 
-// Who you are throwing to: their GitHub picture, and whether their computer
-// has Paper Planes. When it doesn't, one tap copies an invite for them.
+// Who you are throwing to: their GitHub picture, and whether they have Paper
+// Planes (a paperplanes.json card on their GitHub) and are online right now.
+// When they don't have it, one tap copies an invite for them.
 Item {
   id: root
 
@@ -19,8 +20,10 @@ Item {
   readonly property bool valid: !!svc && svc.validName(name)
   readonly property var info: valid ? svc.person(name) : null
   readonly property string state: info ? info.state : ""
-  readonly property bool needsInvite: state === "unknown" || state === "nokeys"
-  readonly property bool blocked: state === "nouser" || state === "nokeys"
+  // no card on their GitHub: they haven't got Paper Planes (or the name is a
+  // typo of a friend who hasn't). Either way, an invite is the next step.
+  readonly property bool needsInvite: state === "noplanes" || state === "nouser"
+  readonly property bool blocked: state === "nouser" || state === "noplanes"
 
   visible: valid && state !== ""
   // on a narrow sheet the invite button goes under the words

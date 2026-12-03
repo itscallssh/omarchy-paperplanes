@@ -1,107 +1,470 @@
 #!/usr/bin/env bash
 # Paper Planes: the courier behind the shell plugin.
 #
-# Who you are is your GitHub username. A plane is signed with a key that
-# lives only on this machine and that you add to your GitHub account, and it
-# is sealed with age to the public SSH keys GitHub lists for the person it is
-# for, so only they can open it and they can tell it really came from you.
-# Sealed planes travel through ntfy.sh, which sees only ciphertext under a
-# topic derived from the recipient's name.
+# Who you are is your GitHub name, proved by signing in to GitHub once with
+# nothing but gist permission. Each computer makes its own plane key and
+# lists its public half in a public gist of yours called paperplanes.json,
+# your "card". Friends' computers read that card to seal planes to you, to
+# check that a plane really came from you, and to see that you have Paper
+# Planes at all. Sealed planes travel through ntfy.sh, which sees only
+# ciphertext under a topic derived from the recipient's name.
 #
-#   planes detect              your GitHub login, if gh or git knows it
-#   planes setup               make this machine's key; prints the public key
-#   planes check USER          is this machine's key on USER's GitHub account?
-#   planes link                add this machine's key to GitHub with gh
-#   planes reach USER          can planes be sent to USER? (they have a key)
-#   planes send ME TO FILE     fold FILE ({"text","paper"} JSON) and throw it
-#   planes ack ME TO ID STATE  tell TO their plane ID has landed or been opened
-#   planes who NAME            is NAME on GitHub with keys? yes|nokeys|nouser
+#   planes login [--device]    sign in with GitHub; prints JSON line events:
+#                              {"event":"code","code","url","expires"}
+#                              {"event":"done","user","card"}
+#                              {"event":"error","reason"}
+#   planes logout              take this computer off your card and sign out
+#   planes status              one JSON line: signedout|linked|offline|missing
+#   planes publish             put this computer's key on your card
+#   planes who NAME            yes SEEN | noplanes | nouser
 #   planes find PREFIX         GitHub names starting with PREFIX, one per line
+#   planes send ME TO FILE     fold FILE ({"text","paper","stamp"}) and throw it
+#   planes ack ME TO ID STATE  tell TO their plane ID has landed or been opened
 #   planes ping ME TO          ask TO's computer if it has Paper Planes running
 #   planes to NAME [TEXT]      throw TEXT (or stdin) from the terminal
 #   planes bind                add Super+Shift+P to Hyprland for the quick throw
-#   planes listen ME           wait for planes; prints one JSON line per plane
-#                              or receipt
+#   planes listen ME           wait for planes; prints one JSON line per plane,
+#                              receipt or knock
 #
 # Nothing here interpolates what arrives into a command; names are checked
-# against GitHub's own rules before they are used anywhere.
+# against GitHub's own rules before they are used anywhere. The GitHub token
+# never appears on a command line or in a log: curl reads it from a pipe.
 set -uo pipefail
 
+HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 STATE="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/paperplanes"
 KEY="$STATE/key"
+AUTH="$STATE/auth.json"
+TOKEN_FILE="$STATE/token"
 RELAY="${PAPERPLANES_RELAY:-https://ntfy.sh}"
-KEYS_URL="${PAPERPLANES_KEYS_URL:-https://github.com/%s.keys}"
+API="${PAPERPLANES_API:-https://api.github.com}"
+GITHUB="${PAPERPLANES_GITHUB:-https://github.com}"
+RAW_PREFIX="${PAPERPLANES_RAW_PREFIX:-https://gist.githubusercontent.com}"
+CLIENT_ID="Ov23liYpVGDBTsqfRTVw"
+REPO="https://github.com/itscallssh/omarchy-paperplanes"
+CARD="paperplanes.json"
 NS="paperplanes@v1"
 MAX_TEXT=1500
+MAX_KEYS=8
+VERSION="$(jq -r '.version // "2"' "$HERE/manifest.json" 2>/dev/null || echo 2)"
+# Real GitHub is HTTPS only; the tests' local stand-in is plain HTTP on 127.0.0.1.
+PROTO="=https"
+[[ "$API$GITHUB$RAW_PREFIX" == *http://127.0.0.1:* ]] && PROTO="=http,https"
+CURL=(curl --proto "$PROTO" --proto-redir "$PROTO" --connect-timeout 8)
 
-mkdir -p "$STATE/keys" && chmod 700 "$STATE"
+umask 077
+mkdir -p "$STATE/cards" && chmod 700 "$STATE"
 
 die() { printf '%s\n' "$1" >&2; exit "${2:-1}"; }
 valid_user() { [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9]|-[A-Za-z0-9]){0,38}$ ]]; }
+valid_key() { [[ "$1" =~ ^ssh-ed25519\ AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$ ]]; }
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 topic() { printf 'pp1-%s' "$(printf 'paperplanes:v1:%s' "$(lower "$1")" | sha256sum | cut -c1-40)"; }
 need() { for c in "$@"; do command -v "$c" >/dev/null 2>&1 || die "missing:$c" 4; done; }
+age_of() { echo $(( $(date +%s) - $(stat -c %Y "$1" 2>/dev/null || echo 0) )); }
+emit() { jq -nc "$@"; }
+# put FILE TEXT: write whole or not at all (temp file in the same folder, then mv)
+put() { local t; t="$(mktemp "$1.XXXXXX")" && printf '%s\n' "$2" > "$t" && chmod 600 "$t" && mv -f "$t" "$1"; }
+me_signed_in() { jq -r '.user // ""' "$AUTH" 2>/dev/null; }
 
-# The SSH keys GitHub publishes for a user, cached for an hour.
-github_keys() {
-  local user; user="$(lower "$1")"
-  local cache="$STATE/keys/$user" fresh="${2:-}"
-  if [[ -z "$fresh" ]]; then
-    local age_s; age_s=$(( $(date +%s) - $(stat -c %Y "$cache" 2>/dev/null || echo 0) ))
-    if (( age_s < 3600 )); then
-      local cached; cached="$(cat "$cache" 2>/dev/null)"
-      if [[ -n "$cached" ]]; then printf '%s\n' "$cached"; return 0; fi
+# ---------------------------------------------------------------- the token
+
+# The token to talk to GitHub with: ours from the device flow, or the GitHub
+# CLI's when that is how you signed in (it is read fresh, never copied).
+TOK=""
+token() {
+  if [[ -n "$TOK" ]]; then printf '%s' "$TOK"; return 0; fi
+  if [[ -s "$TOKEN_FILE" ]]; then head -n 1 "$TOKEN_FILE"; return 0; fi
+  if [[ "$(jq -r '.via // ""' "$AUTH" 2>/dev/null)" == gh ]] && command -v gh >/dev/null 2>&1; then
+    gh auth token --hostname github.com 2>/dev/null | head -n 1
+  fi
+}
+
+# api METHOD URL OUT [BODYFILE] → prints the HTTP status; headers go to OUT.h.
+# Exit 3 when GitHub can't be reached at all. NOAUTH=1 leaves the token out.
+api() {
+  local method="$1" url="$2" out="$3" body="${4:-}" tok=""
+  local args=(-sS --max-time 20 --max-filesize 2097152 -X "$method" -o "$out" -D "$out.h" -w '%{http_code}'
+    -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" -H "User-Agent: paperplanes/$VERSION")
+  [[ -n "$body" ]] && args+=(-H "Content-Type: application/json" --data-binary "@$body")
+  [[ "${NOAUTH:-}" == 1 ]] || tok="$(token)"
+  local code
+  if [[ -n "$tok" ]]; then
+    code="$("${CURL[@]}" "${args[@]}" -H @<(printf 'Authorization: Bearer %s\n' "$tok") "$url" 2>/dev/null)" || return 3
+  else
+    code="$("${CURL[@]}" "${args[@]}" "$url" 2>/dev/null)" || return 3
+  fi
+  [[ "$code" =~ ^[0-9]{3}$ && "$code" != 000 ]] || return 3
+  printf '%s' "$code"
+}
+header() { grep -i "^$2:" "$1" 2>/dev/null | tail -n 1 | cut -d: -f2- | tr -d '\r' | sed 's/^ *//'; }
+limited() {   # was this 403/429 GitHub's rate limit?
+  [[ "$1" == 429 ]] && return 0
+  [[ "$1" == 403 && "$(header "$2" x-ratelimit-remaining)" == 0 ]]
+}
+
+# ---------------------------------------------------------------- cards
+
+# card_of USER [TTL] [fresh] prints USER's card as {user, keys, seen, version}.
+# Exit 10: they are on GitHub but have no card (no Paper Planes).
+# Exit 11: no such GitHub account. Exit 3: offline. Exit 5: rate limited.
+# The card counts only if it is a gist USER owns, its file is served from
+# USER's own gist address, and it names USER inside.
+card_of() {
+  local u; u="$(lower "$1")"; local ttl="${2:-3600}" fresh="${3:-}"
+  valid_user "$u" || return 11
+  local cache="$STATE/cards/$u.json"
+  if [[ -z "$fresh" && -s "$cache" ]]; then
+    local a; a="$(age_of "$cache")"
+    local none; none="$(jq -r '.none // ""' "$cache" 2>/dev/null)"
+    if [[ -n "$none" ]]; then
+      if (( a < (ttl < 300 ? ttl : 300) )); then [[ "$none" == nouser ]] && return 11; return 10; fi
+    elif (( a < ttl )); then cat "$cache"; return 0
     fi
   fi
-  local url; url="$(printf "$KEYS_URL" "$user")"
-  local body
-  if ! body="$(curl -fsSL --max-time 12 --max-filesize 131072 "$url" 2>/dev/null | head -c 131072)"; then
-    # GitHub unreachable: the last list we saw is better than nothing
-    [[ -s "$cache" ]] && { cat "$cache" 2>/dev/null; return 0; }
-    return 1
+  local tmp rc=0; tmp="$(mktemp -d)"
+  fetch_card "$u" "$tmp" > "$tmp/out" || rc=$?
+  case "$rc" in
+    0) cp "$tmp/out" "$cache.$$" && mv -f "$cache.$$" "$cache"; cat "$tmp/out" ;;
+    10) put "$cache" '{"none":"noplanes"}' ;;
+    11) put "$cache" '{"none":"nouser"}' ;;
+    *) # GitHub unreachable: the last card we saw is better than nothing
+       if [[ -s "$cache" ]] && jq -e '.keys' "$cache" >/dev/null 2>&1; then cat "$cache"; rc=0; fi ;;
+  esac
+  rm -rf "$tmp"
+  return "$rc"
+}
+
+fetch_card() {   # fetch_card user tmpdir
+  local u="$1" tmp="$2" page=1 raw="" code rc
+  while (( page <= 3 )); do
+    code="$(api GET "$API/users/$u/gists?per_page=100&page=$page" "$tmp/list")" || return 3
+    case "$code" in
+      200) ;;
+      404) return 11 ;;
+      *) limited "$code" "$tmp/list.h" && return 5; return 3 ;;
+    esac
+    jq -e 'type == "array"' "$tmp/list" >/dev/null 2>&1 || return 3
+    raw="$(jq -r --arg u "$u" --arg p "$(lower "$RAW_PREFIX/$u/")" --arg f "$CARD" '
+      (if type == "array" then . else [] end)
+      | map(select(((.owner.login // "") | ascii_downcase) == $u)
+            | (.files[$f]? // empty) | select(type == "object")
+            | (.raw_url // "") | strings
+            | select(ascii_downcase | startswith($p)))
+      | first // empty' "$tmp/list" 2>/dev/null)"
+    [[ -n "$raw" ]] && break
+    (( $(jq 'if type == "array" then length else 0 end' "$tmp/list" 2>/dev/null || echo 0) < 100 )) && break
+    page=$(( page + 1 ))
+  done
+  [[ -n "$raw" && "$raw" =~ ^[A-Za-z0-9:/._%~-]+$ && "$raw" != *..* ]] || return 10
+  "${CURL[@]}" -fsS --max-time 15 --max-filesize 65536 -o "$tmp/card" "$raw" 2>/dev/null || return 3
+  # Strict, and closed on anything odd: the right app and version, the owner's
+  # own name, 1 to 8 keys, every one a bare ssh-ed25519 key. One bad key
+  # rejects the whole card rather than quietly trusting the rest.
+  rc=0
+  jq -ce --arg u "$u" --argjson max "$MAX_KEYS" '
+    select(type == "object"
+      and .app == "paperplanes" and .v == 2
+      and (.user | type) == "string" and (.user | ascii_downcase) == $u
+      and (.keys | type) == "array" and (.keys | length) >= 1 and (.keys | length) <= $max
+      and all(.keys[]; type == "string" and test("^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$"))
+      and ((.seen // 0) | type) == "number")
+    | {user, keys: (.keys | reduce .[] as $k ([]; if index([$k]) then . else . + [$k] end)),
+       seen: ((.seen // 0) | floor), version: ((.version // "") | tostring | .[0:16])}' "$tmp/card" 2>/dev/null || rc=10
+  return "$rc"
+}
+
+# The public keys on USER's card, one per line, that ssh-keygen accepts.
+card_keys() {   # card_keys USER [fresh]
+  local card rc=0
+  card="$(card_of "$1" 3600 "${2:-}")" || rc=$?
+  (( rc == 0 )) || return "$rc"
+  local k one; one="$(mktemp)"
+  while IFS= read -r k; do
+    valid_key "$k" || continue
+    printf '%s\n' "$k" > "$one"
+    ssh-keygen -l -f "$one" >/dev/null 2>&1 && printf '%s\n' "$k"
+  done < <(jq -r '.keys[]?' <<<"$card")
+  rm -f "$one"
+}
+
+# Your own card's gist: prints "ID" and leaves its keys in $1/keys.
+own_gist() {   # own_gist tmpdir me
+  local tmp="$1" me; me="$(lower "$2")"; local page=1 code id=""
+  while (( page <= 3 )); do
+    code="$(api GET "$API/gists?per_page=100&page=$page" "$tmp/mine")" || return 3
+    case "$code" in
+      200) ;;
+      401) return 7 ;;
+      *) limited "$code" "$tmp/mine.h" && return 5; return 3 ;;
+    esac
+    # a list we can't read must never look like "you have no card yet"
+    jq -e 'type == "array"' "$tmp/mine" >/dev/null 2>&1 || return 3
+    id="$(jq -r --arg u "$me" --arg f "$CARD" '
+      (if type == "array" then . else [] end)
+      | map(select(((.owner.login // "") | ascii_downcase) == $u and (.files[$f]? | type) == "object") | .id)
+      | first // empty' "$tmp/mine" 2>/dev/null)"
+    [[ -n "$id" ]] && break
+    (( $(jq 'if type == "array" then length else 0 end' "$tmp/mine" 2>/dev/null || echo 0) < 100 )) && break
+    page=$(( page + 1 ))
+  done
+  : > "$tmp/keys"
+  [[ -n "$id" ]] || return 0
+  [[ "$id" =~ ^[0-9a-f]{20,40}$ ]] || return 3
+  code="$(api GET "$API/gists/$id" "$tmp/gist")" || return 3
+  [[ "$code" == 200 ]] || { limited "$code" "$tmp/gist.h" && return 5; return 3; }
+  jq -r --arg f "$CARD" '.files[$f].content // "" | (fromjson? // {}) | (.keys // [])[]? | strings' "$tmp/gist" 2>/dev/null \
+    | while IFS= read -r k; do k="$(cut -d' ' -f1,2 <<<"$k")"; valid_key "$k" && printf '%s\n' "$k"; done > "$tmp/keys"
+  printf '%s\n' "$id"
+}
+
+# Put this computer's key on your card (and drop it with "remove"). Merges with
+# the keys your other computers put there, newest first, at most eight.
+# Updates the one card you have; makes it only when there is none.
+publish() {   # publish [remove]
+  local mode="${1:-add}" me; me="$(me_signed_in)"
+  valid_user "$me" || return 7
+  [[ -s "$KEY.pub" ]] || make_key >/dev/null || return 1
+  local mine; mine="$(cut -d' ' -f1,2 "$KEY.pub")"
+  local tmp rc=0 id; tmp="$(mktemp -d)"
+  id="$(own_gist "$tmp" "$me")" || rc=$?
+  if (( rc != 0 )); then rm -rf "$tmp"; return "$rc"; fi
+  if [[ "$mode" == remove ]]; then
+    grep -vxF "$mine" "$tmp/keys" > "$tmp/k" || true
+  else
+    { printf '%s\n' "$mine"; grep -vxF "$mine" "$tmp/keys"; } | head -n "$MAX_KEYS" > "$tmp/k"
   fi
-  body="$(printf '%s\n' "$body" | grep -E '^(ssh-ed25519|ssh-rsa) [A-Za-z0-9+/=]+' | head -n 20)"
-  printf '%s\n' "$body" > "$cache.$$" && mv -f "$cache.$$" "$cache"
-  printf '%s\n' "$body"
+  local code
+  if [[ "$mode" == remove && ! -s "$tmp/k" ]]; then
+    # the last computer left: the card goes
+    if [[ -n "$id" ]]; then
+      code="$(api DELETE "$API/gists/$id" "$tmp/resp")" || { rm -rf "$tmp"; return 3; }
+      [[ "$code" == 204 || "$code" == 404 ]] || { rm -rf "$tmp"; return 3; }
+    fi
+    rm -f "$STATE/published" "$STATE/cards/$(lower "$me").json"
+    rm -rf "$tmp"; echo "removed"; return 0
+  fi
+  [[ "$mode" == remove && -z "$id" ]] && { rm -rf "$tmp"; echo "removed"; return 0; }
+  jq -n --arg u "$me" --rawfile k "$tmp/k" --argjson seen "$(date +%s)" --arg version "$VERSION" --arg get "$REPO" \
+    '{app: "paperplanes", v: 2, user: $u, keys: ($k | split("\n") | map(select(length > 0))), seen: $seen, version: $version, get: $get}' > "$tmp/card"
+  jq -n --rawfile c "$tmp/card" --arg f "$CARD" \
+    '{description: "Paper Planes for Omarchy: my public plane keys, so friends can throw paper planes to me.", public: true, files: {($f): {content: $c}}}' > "$tmp/body"
+  if [[ -n "$id" ]]; then
+    jq 'del(.public)' "$tmp/body" > "$tmp/b2" && mv "$tmp/b2" "$tmp/body"
+    code="$(api PATCH "$API/gists/$id" "$tmp/resp" "$tmp/body")" || { rm -rf "$tmp"; return 3; }
+  else
+    code="$(api POST "$API/gists" "$tmp/resp" "$tmp/body")" || { rm -rf "$tmp"; return 3; }
+  fi
+  case "$code" in
+    200|201) ;;
+    401) rm -rf "$tmp"; return 7 ;;
+    403|404) limited "$code" "$tmp/resp.h" && { rm -rf "$tmp"; return 5; }; rm -rf "$tmp"; return 8 ;;   # no gist permission
+    *) rm -rf "$tmp"; return 3 ;;
+  esac
+  if [[ "$mode" == remove ]]; then rm -f "$STATE/published"; else put "$STATE/published" "$mine"; fi
+  rm -f "$STATE/cards/$(lower "$me").json"
+  rm -rf "$tmp"
+  echo "published"
+}
+cmd_publish() {
+  local rc=0; publish || rc=$?
+  case "$rc" in 0) ;; 7) die "signedout" 7 ;; 8) die "noscope" 8 ;; 5) die "ratelimited" 3 ;; *) die "offline" 3 ;; esac
+}
+# Is the card up to date with this computer's key, and less than a day old?
+card_fresh() {
+  [[ -s "$STATE/published" && -s "$KEY.pub" ]] || return 1
+  [[ "$(cat "$STATE/published")" == "$(cut -d' ' -f1,2 "$KEY.pub")" ]] || return 1
+  (( $(age_of "$STATE/published") < 86400 ))
 }
 
-cmd_detect() {
-  local who=""
-  if command -v gh >/dev/null 2>&1; then who="$(gh api user --jq .login 2>/dev/null || true)"; fi
-  [[ -z "$who" ]] && who="$(git config --global github.user 2>/dev/null || true)"
-  valid_user "$who" && printf '%s\n' "$who"
-}
+# ---------------------------------------------------------------- signing in
 
-cmd_setup() {
+make_key() {
   need ssh-keygen
   if [[ ! -s "$KEY" ]]; then
     ssh-keygen -q -t ed25519 -N "" -C "paper-planes@$(hostname 2>/dev/null || echo omarchy)" -f "$KEY" >/dev/null </dev/null || die "keygen" 1
     chmod 600 "$KEY"
+    rm -f "$STATE/published"
   fi
   cat "$KEY.pub"
 }
 
-cmd_check() {
-  valid_user "$1" || die "baduser" 2
-  [[ -s "$KEY.pub" ]] || cmd_setup >/dev/null
-  local mine; mine="$(cut -d' ' -f2 "$KEY.pub")"
-  local keys; keys="$(github_keys "$1" fresh)" || die "offline" 3
-  if [[ -z "$keys" ]]; then echo "unlinked"; return 0; fi
-  if printf '%s\n' "$keys" | cut -d' ' -f2 | grep -qxF "$mine"; then echo "linked"; else echo "unlinked"; fi
+# GET /user with the current token: prints the login, or exits 7 (bad token),
+# 3 (offline), 5 (rate limited). Leaves the granted scopes in $1.h.
+whoami_gh() {   # whoami_gh outfile
+  local code; code="$(api GET "$API/user" "$1")" || return 3
+  case "$code" in
+    200) local u; u="$(jq -r '.login // ""' "$1" 2>/dev/null)"; valid_user "$u" || return 3; printf '%s\n' "$u" ;;
+    401) return 7 ;;
+    *) limited "$code" "$1.h" && return 5; return 3 ;;
+  esac
+}
+has_gist_scope() { header "$1" x-oauth-scopes | tr ',' '\n' | sed 's/^ *//; s/ *$//' | grep -qx gist; }
+
+save_auth() {   # save_auth user via
+  put "$AUTH" "$(jq -nc --arg u "$1" --arg via "$2" '{user: $u, via: $via}')"
 }
 
-cmd_link() {
-  [[ -s "$KEY.pub" ]] || cmd_setup >/dev/null
-  command -v gh >/dev/null 2>&1 || die "nogh" 5
-  gh ssh-key add "$KEY.pub" --title "Paper Planes ($(hostname 2>/dev/null || echo omarchy))" >/dev/null 2>&1 || die "ghfailed" 6
-  echo "added"
+finish_login() {   # finish_login user via
+  save_auth "$1" "$2"
+  rm -f "$STATE/cards/$(lower "$1").json"
+  local rc=0; publish >/dev/null || rc=$?
+  case "$rc" in
+    0) emit --arg u "$1" '{event: "done", user: $u, card: true}' ;;
+    8) logout_local; emit '{event: "error", reason: "noscope"}'; exit 1 ;;
+    *) emit --arg u "$1" '{event: "done", user: $u, card: false}' ;;   # status puts it up later
+  esac
 }
 
-cmd_reach() {
-  valid_user "$1" || die "baduser" 2
-  local keys; keys="$(github_keys "$1")" || die "offline" 3
-  [[ -n "$keys" ]] && echo "yes" || echo "nokeys"
+# The GitHub CLI's sign-in, when it is there and allowed to write gists.
+try_gh() {
+  command -v gh >/dev/null 2>&1 || return 1
+  local tok; tok="$(gh auth token --hostname github.com 2>/dev/null | head -n 1)"
+  [[ -n "$tok" ]] || return 1
+  local tmp u rc=0; tmp="$(mktemp -d)"
+  TOK="$tok"; u="$(whoami_gh "$tmp/user")" || rc=$?
+  if (( rc == 0 )) && ! has_gist_scope "$tmp/user.h"; then
+    emit '{event: "note", reason: "gh_noscope"}'
+    rc=8
+  fi
+  TOK=""; rm -rf "$tmp"
+  (( rc == 0 )) || return 1
+  rm -f "$TOKEN_FILE"
+  finish_login "$u" gh
 }
+
+# form URL DATA OUT → the HTTP status of a form POST to github.com
+form() {
+  local code
+  code="$("${CURL[@]}" -sS --max-time 20 -X POST -H "Accept: application/json" -H "User-Agent: paperplanes/$VERSION" \
+    -o "$3" -D "$3.h" -w '%{http_code}' --data-binary @<(printf '%s' "$2") "$1" 2>/dev/null)" || return 3
+  [[ "$code" =~ ^[0-9]{3}$ && "$code" != 000 ]] || return 3
+  printf '%s' "$code"
+}
+fail() { emit --arg r "$1" '{event: "error", reason: $r}'; exit 1; }
+
+device_login() {
+  local tmp code; tmp="$(mktemp -d)"; trap "rm -rf '$tmp'" EXIT
+  code="$(form "$GITHUB/login/device/code" "client_id=$CLIENT_ID&scope=gist" "$tmp/dc")" || fail offline
+  [[ "$code" == 429 ]] && fail ratelimited
+  local dc uc url expires interval
+  dc="$(jq -r '.device_code // ""' "$tmp/dc" 2>/dev/null)"
+  uc="$(jq -r '.user_code // ""' "$tmp/dc" 2>/dev/null)"
+  url="$(jq -r '.verification_uri // ""' "$tmp/dc" 2>/dev/null)"
+  expires="$(jq -r '.expires_in // 900' "$tmp/dc" 2>/dev/null)"
+  interval="$(jq -r '.interval // 5' "$tmp/dc" 2>/dev/null)"
+  if [[ "$code" != 200 || ! "$dc" =~ ^[A-Za-z0-9_-]{8,128}$ || ! "$uc" =~ ^[A-Z0-9]{4}-[A-Z0-9]{4}$ ]]; then
+    [[ "$(jq -r '.error // ""' "$tmp/dc" 2>/dev/null)" == slow_down ]] && fail ratelimited
+    (( code >= 500 )) && fail offline
+    fail app
+  fi
+  [[ "$url" == "$GITHUB/"* && "$url" =~ ^[A-Za-z0-9:/._-]+$ ]] || url="$GITHUB/login/device"
+  [[ "$expires" =~ ^[0-9]+$ ]] || expires=900
+  [[ "$interval" =~ ^[0-9]+$ ]] || interval=5
+  (( expires > 900 )) && expires=900
+  (( interval < 1 )) && interval=1
+  emit --arg c "$uc" --arg u "$url" --argjson e "$expires" '{event: "code", code: $c, url: $u, expires: $e}'
+
+  local deadline=$(( $(date +%s) + expires )) misses=0 err tok scope
+  while (( $(date +%s) < deadline )); do
+    sleep "$interval"
+    code="$(form "$GITHUB/login/oauth/access_token" "client_id=$CLIENT_ID&device_code=$dc&grant_type=urn:ietf:params:oauth:grant-type:device_code" "$tmp/t")" || {
+      misses=$(( misses + 1 )); (( misses >= 5 )) && fail offline; continue
+    }
+    misses=0
+    (( code >= 500 )) && continue
+    [[ "$code" == 429 ]] && { interval=$(( interval + 5 )); continue; }
+    err="$(jq -r '.error // ""' "$tmp/t" 2>/dev/null)"
+    case "$err" in
+      authorization_pending) continue ;;
+      slow_down) local ni; ni="$(jq -r '.interval // 0' "$tmp/t" 2>/dev/null)"
+                 if [[ "$ni" =~ ^[0-9]+$ ]] && (( ni > interval )); then interval="$ni"; else interval=$(( interval + 5 )); fi
+                 continue ;;
+      expired_token|token_expired) fail expired ;;
+      access_denied) fail denied ;;
+      "") ;;
+      *) fail app ;;
+    esac
+    tok="$(jq -r '.access_token // ""' "$tmp/t" 2>/dev/null)"
+    scope="$(jq -r '.scope // ""' "$tmp/t" 2>/dev/null)"
+    [[ "$tok" =~ ^[A-Za-z0-9_]{20,255}$ ]] || fail app
+    tr ',' '\n' <<<"$scope" | sed 's/^ *//; s/ *$//' | grep -qx gist || fail noscope
+    put "$TOKEN_FILE" "$tok" || fail failed
+    local u rc=0; u="$(whoami_gh "$tmp/user")" || rc=$?
+    case "$rc" in 0) ;; 7) rm -f "$TOKEN_FILE"; fail denied ;; 5) fail ratelimited ;; *) fail offline ;; esac
+    finish_login "$u" device
+    return 0
+  done
+  fail expired
+}
+
+cmd_login() {
+  command -v curl >/dev/null 2>&1 || fail "missing:curl"
+  command -v jq >/dev/null 2>&1 || { printf '{"event":"error","reason":"missing:jq"}\n'; exit 1; }
+  command -v ssh-keygen >/dev/null 2>&1 || fail "missing:ssh-keygen"
+  command -v age >/dev/null 2>&1 || fail "missing:age"
+  make_key >/dev/null
+  if [[ "${1:-}" != --device ]]; then try_gh && return 0; fi
+  device_login
+}
+
+logout_local() {
+  local me; me="$(me_signed_in)"
+  rm -f "$TOKEN_FILE" "$AUTH" "$STATE/published"
+  [[ -n "$me" ]] && rm -f "$STATE/cards/$(lower "$me").json"
+  return 0
+}
+# Signing out takes this computer's key off your card first (and the card
+# itself when this was the last computer on it), so nobody seals planes to a
+# key that no longer listens.
+cmd_logout() {
+  local out rc=0
+  if [[ -s "$AUTH" ]]; then out="$(publish remove)" || rc=$?; fi
+  logout_local
+  if (( rc == 0 )); then echo "signedout"; else echo "signedout card-kept"; fi
+}
+
+# Where we stand, as one JSON line, and the card put right if it needs it.
+cmd_status() {
+  local t
+  for t in jq curl ssh-keygen age; do
+    command -v "$t" >/dev/null 2>&1 || { printf '{"state":"missing","tool":"%s"}\n' "$t"; return 0; }
+  done
+  make_key >/dev/null
+  rm -rf "$STATE/keys"   # v1's cache of GitHub SSH keys
+  local me; me="$(me_signed_in)"
+  if ! valid_user "$me" || [[ -z "$(token)" ]]; then
+    local legacy=false
+    [[ -n "$(jq -r '.user // ""' "$STATE/config.json" 2>/dev/null)" ]] && legacy=true
+    [[ -n "$me" ]] && logout_local
+    emit --argjson l "$legacy" '{state: "signedout", legacy: $l}'
+    return 0
+  fi
+  local tmp u rc=0; tmp="$(mktemp -d)"
+  u="$(whoami_gh "$tmp/user")" || rc=$?
+  rm -rf "$tmp"
+  case "$rc" in
+    0) ;;
+    7) logout_local; emit '{state: "signedout", reason: "revoked", legacy: false}'; return 0 ;;
+    *) emit --arg u "$me" '{state: "offline", user: $u}'; return 0 ;;
+  esac
+  if [[ "$(lower "$u")" != "$(lower "$me")" ]]; then
+    # renamed on GitHub, or gh now signed in as someone else
+    save_auth "$u" "$(jq -r '.via // "device"' "$AUTH")"; me="$u"; rm -f "$STATE/published"
+  fi
+  if ! card_fresh; then
+    rc=0; publish >/dev/null || rc=$?
+    case "$rc" in
+      0) ;;
+      7) logout_local; emit '{state: "signedout", reason: "revoked", legacy: false}'; return 0 ;;
+      8) logout_local; emit '{state: "signedout", reason: "noscope", legacy: false}'; return 0 ;;
+      *) emit --arg u "$me" '{state: "offline", user: $u}'; return 0 ;;
+    esac
+  fi
+  emit --arg u "$me" '{state: "linked", user: $u}'
+}
+
+# ---------------------------------------------------------------- planes
 
 # Folds a note into a sealed plane, printed as one line of base64.
 pack() {
@@ -121,19 +484,23 @@ pack() {
         paper: ((.paper // "airmail") | tostring | .[0:16]),
         stamp: ((.stamp // "") | tostring | if test("^[a-z]{1,16}$") then . else "" end)}
      end' "$file" > "$tmp/note.json" 2>/dev/null || die "badnote" 2
-  printf '%s' "$id" > "$STATE/.lastid"
+  # who it can be sealed to comes first: no card, no plane
+  local rc=0
+  card_keys "$to" > "$tmp/recipients" || rc=$?
+  case "$rc" in 0) ;; 10) die "noplanes" 3 ;; 11) die "nouser" 3 ;; 5) die "ratelimited" 3 ;; *) die "offline" 3 ;; esac
+  [[ -s "$tmp/recipients" ]] || die "noplanes" 3
+  put "$STATE/.lastid" "$id"
   ssh-keygen -Y sign -q -f "$KEY" -n "$NS" "$tmp/note.json" >/dev/null 2>&1 </dev/null || die "sign" 1
-  github_keys "$to" | awk '/^ssh-ed25519/{print}' > "$tmp/r"
-  github_keys "$to" | awk '/^ssh-rsa/{print}' | head -n 2 >> "$tmp/r"
-  # only keys age and ssh-keygen accept
-  : > "$tmp/recipients"
-  while IFS= read -r k; do
-    printf '%s\n' "$k" > "$tmp/one"
-    ssh-keygen -l -f "$tmp/one" >/dev/null 2>&1 && printf '%s\n' "$k" >> "$tmp/recipients"
-  done < <(head -n 6 "$tmp/r")
-  head -n 4 "$tmp/recipients" > "$tmp/r" && mv "$tmp/r" "$tmp/recipients"
-  [[ -s "$tmp/recipients" ]] || die "nokeys" 3
   { base64 -w0 "$tmp/note.json"; printf '\n'; cat "$tmp/note.json.sig"; } | gzip -9 | age -R "$tmp/recipients" 2>/dev/null | base64 -w0 || die "seal" 1
+}
+
+verify_from() {   # verify_from FROM NOTE SIG [fresh]
+  local allowed; allowed="$(mktemp)"
+  card_keys "$1" "${4:-}" 2>/dev/null | awk -v who="$(lower "$1")" '{print who, "namespaces=\"paperplanes@v1\"", $1, $2}' > "$allowed"
+  local rc=1
+  [[ -s "$allowed" ]] && ssh-keygen -Y verify -f "$allowed" -I "$(lower "$1")" -n "$NS" -s "$3" < "$2" >/dev/null 2>&1 && rc=0
+  rm -f "$allowed"
+  return "$rc"
 }
 
 # Opens a sealed plane meant for me. Prints the note as JSON, or nothing.
@@ -155,10 +522,14 @@ unpack() {
   local now; now="$(date +%s)"
   (( ts > now - 3*86400 && ts < now + 600 )) || return 1
   if grep -qxF "$id" "$STATE/seen" 2>/dev/null; then return 1; fi
-  # it must be signed by a key on the sender's own GitHub account
-  github_keys "$from" fresh | awk -v who="$(lower "$from")" '/^ssh-ed25519/{print who, "namespaces=\"paperplanes@v1\"", $1, $2}' > "$tmp/allowed"
-  [[ -s "$tmp/allowed" ]] || return 1
-  ssh-keygen -Y verify -f "$tmp/allowed" -I "$(lower "$from")" -n "$NS" -s "$tmp/note.sig" < "$tmp/note.json" >/dev/null 2>&1 || return 1
+  # it must be signed by a key on the sender's own card; a key we haven't
+  # seen yet (a computer they just added) earns one fresh look, at most once
+  # a minute per sender
+  if ! verify_from "$from" "$tmp/note.json" "$tmp/note.sig"; then
+    local cache; cache="$STATE/cards/$(lower "$from").json"
+    [[ -s "$cache" ]] && (( $(age_of "$cache") < 60 )) && return 1
+    verify_from "$from" "$tmp/note.json" "$tmp/note.sig" fresh || return 1
+  fi
   printf '%s\n' "$id" >> "$STATE/seen"
   tail -n 500 "$STATE/seen" > "$STATE/seen.tmp" && mv "$STATE/seen.tmp" "$STATE/seen"
   local kind; kind="$(jq -r '.kind // "note"' "$tmp/note.json")"
@@ -174,6 +545,11 @@ unpack() {
   fi
 }
 
+post() {   # post RECIPIENT SEALED
+  curl -fsS --connect-timeout 8 --max-time 20 --retry 2 --retry-delay 1 --retry-connrefused -X POST -H "Content-Type: text/plain" \
+    --data-binary @<(printf 'PP1:%s' "$2") "$RELAY/$(topic "$1")" >/dev/null 2>&1 || die "offline" 3
+}
+
 cmd_send() {
   need jq age ssh-keygen curl gzip base64
   local me="$1" to="$2" file="$3"
@@ -182,8 +558,8 @@ cmd_send() {
   [[ -s "$KEY" ]] || die "nokey" 2
   local sealed; sealed="$(pack "$me" "$to" "$file")" || exit $?
   [[ -n "$sealed" ]] || die "seal" 1
-  curl -fsS --max-time 20 --retry 2 --retry-delay 1 --retry-connrefused -X POST -H "Content-Type: text/plain" --data-binary "PP1:$sealed" "$RELAY/$(topic "$to")" >/dev/null 2>&1 || die "offline" 3
-  printf 'sent %s\n' "$(cat "$STATE/.lastid" 2>/dev/null)"
+  post "$to" "$sealed"
+  printf 'sent %s\n' "$(head -n 1 "$STATE/.lastid" 2>/dev/null)"
 }
 
 # A receipt: "your plane landed" or "your plane was opened", sealed and
@@ -200,43 +576,34 @@ cmd_ack() {
   local sealed; sealed="$(pack "$me" "$to" "$tmpf")"; local rc=$?
   rm -f "$tmpf"
   (( rc == 0 )) && [[ -n "$sealed" ]] || die "seal" 1
-  curl -fsS --max-time 20 --retry 2 --retry-delay 1 --retry-connrefused -X POST -H "Content-Type: text/plain" --data-binary "PP1:$sealed" "$RELAY/$(topic "$to")" >/dev/null 2>&1 || die "offline" 3
+  post "$to" "$sealed"
   echo "acked"
 }
 
-post() {   # post RECIPIENT SEALED
-  curl -fsS --max-time 20 --retry 2 --retry-delay 1 --retry-connrefused -X POST -H "Content-Type: text/plain" --data-binary "PP1:$2" "$RELAY/$(topic "$1")" >/dev/null 2>&1 || die "offline" 3
-}
-
-# Is this a GitHub account, and can a plane be sealed to it?
+# Does NAME have Paper Planes? Their card says so, and when it was last seen.
 cmd_who() {
   valid_user "$1" || { echo "nouser"; return 0; }
-  local url; url="$(printf "$KEYS_URL" "$(lower "$1")")"
-  local code body
-  body="$(curl -sSL --max-time 12 --max-filesize 131072 -w '\n%{http_code}' "$url" 2>/dev/null)" || {
-    [[ "$url" == file://* ]] && { echo "nouser"; return 0; }
-    die "offline" 3
-  }
-  code="${body##*$'\n'}"; body="${body%$'\n'*}"
-  case "$code" in
-    404) echo "nouser" ;;
-    200) if grep -q '^ssh-ed25519 ' <<<"$body"; then echo "yes"; else echo "nokeys"; fi ;;
-    *) # a local key list (tests) has no status code
-       [[ "$url" == file://* ]] || die "offline" 3
-       if grep -q '^ssh-ed25519 ' <<<"$body"; then echo "yes"; else echo "nokeys"; fi ;;
+  local card rc=0
+  card="$(card_of "$1" 600)" || rc=$?
+  case "$rc" in
+    0) printf 'yes %s\n' "$(jq -r '.seen // 0' <<<"$card")" ;;
+    10) echo "noplanes" ;;
+    11) echo "nouser" ;;
+    5) die "ratelimited" 3 ;;
+    *) die "offline" 3 ;;
   esac
 }
 
-# GitHub names that start with what you've typed (GitHub allows a few of
-# these a minute without a login, which is plenty for typing).
+# GitHub names that start with what you've typed.
 cmd_find() {
   need jq curl
   local q="$1"
   [[ "$q" =~ ^[A-Za-z0-9-]{1,39}$ ]] || return 0
-  curl -fsSL --max-time 8 -H "Accept: application/vnd.github+json" \
-    "https://api.github.com/search/users?q=${q}+in:login&per_page=6" 2>/dev/null \
-    | jq -r '.items[]?.login // empty' 2>/dev/null \
+  local tmp code; tmp="$(mktemp -d)"
+  code="$(api GET "$API/search/users?q=${q}+in:login&per_page=6" "$tmp/r")" || { rm -rf "$tmp"; return 0; }
+  [[ "$code" == 200 ]] && jq -r '.items[]?.login // empty' "$tmp/r" 2>/dev/null \
     | while IFS= read -r n; do valid_user "$n" && printf '%s\n' "$n"; done | head -n 6
+  rm -rf "$tmp"
 }
 
 cmd_ping() {
@@ -246,15 +613,15 @@ cmd_ping() {
   [[ -s "$KEY" ]] || die "nokey" 2
   local f; f="$(mktemp)"; echo '{"kind":"ping"}' > "$f"
   local sealed; sealed="$(pack "$me" "$to" "$f")"; local rc=$?; rm -f "$f"
-  (( rc == 0 )) && [[ -n "$sealed" ]] || die "nokeys" 1
+  (( rc == 0 )) && [[ -n "$sealed" ]] || exit "$(( rc ? rc : 1 ))"
   post "$to" "$sealed"
-  printf 'pinged %s\n' "$(cat "$STATE/.lastid" 2>/dev/null)"
+  printf 'pinged %s\n' "$(head -n 1 "$STATE/.lastid" 2>/dev/null)"
 }
 
 pong() {   # pong ME TO REF, at most once every 20 s per sender
   local me="$1" to="$2" ref="$3" mark="$STATE/pong-$(lower "$2")"
   [[ "$ref" =~ ^[0-9a-f]{8,64}$ ]] || return 0
-  if [[ -e "$mark" ]] && (( $(date +%s) - $(stat -c %Y "$mark") < 20 )); then return 0; fi
+  if [[ -e "$mark" ]] && (( $(age_of "$mark") < 20 )); then return 0; fi
   touch "$mark"
   local f; f="$(mktemp)"
   jq -nc --arg ref "$ref" '{kind: "pong", ref: $ref}' > "$f"
@@ -267,15 +634,27 @@ cmd_to() {
   need jq
   local to="${1#@}"; shift || true
   valid_user "$to" || die "usage: planes to NAME [TEXT]" 2
-  local me; me="$(jq -r '.user // ""' "$STATE/config.json" 2>/dev/null)"
-  valid_user "$me" || die "Set up Paper Planes first: click the plane in the bar." 2
+  local me; me="$(me_signed_in)"
+  valid_user "$me" || die "Sign in first: click the plane in the bar, or run: planes login" 2
   local text="$*"
   [[ -n "$text" ]] || text="$(head -c 6000)"
   [[ -n "${text//[[:space:]]/}" ]] || die "Nothing to throw." 2
   local f; f="$(mktemp)"
   jq -nc --arg t "$text" --arg p "$(jq -r '.paper // "airmail"' "$STATE/config.json" 2>/dev/null)" '{text: $t, paper: $p}' > "$f"
-  local out; out="$(cmd_send "$me" "$to" "$f")"; local rc=$?; rm -f "$f"
-  (( rc == 0 )) || exit $rc
+  local out err rc=0; err="$(mktemp)"
+  out="$(cmd_send "$me" "$to" "$f" 2>"$err")" || rc=$?
+  rm -f "$f"
+  if (( rc != 0 )); then
+    case "$(tail -n 1 "$err")" in
+      noplanes) printf '@%s hasn'"'"'t installed Paper Planes yet. Send them: omarchy plugin add %s --enable\n' "$to" "$REPO" >&2 ;;
+      nouser) printf 'There'"'"'s no @%s on GitHub.\n' "$to" >&2 ;;
+      offline) echo "Couldn't reach GitHub or the relay. Check your connection." >&2 ;;
+      ratelimited) echo "GitHub asked us to slow down. Try again in a few minutes." >&2 ;;
+      *) cat "$err" >&2 ;;
+    esac
+    rm -f "$err"; exit "$rc"
+  fi
+  rm -f "$err"
   printf 'Thrown to @%s.\n' "$to"
   printf '%s\n' "$out" >> "$STATE/cli-sent"
 }
@@ -296,11 +675,15 @@ cmd_listen() {
   need jq age ssh-keygen curl gzip base64
   local me="$1"
   valid_user "$me" || die "baduser" 2
-  [[ -s "$KEY" ]] || cmd_setup >/dev/null
+  [[ -s "$KEY" ]] || make_key >/dev/null
   local t; t="$(topic "$me")"
   local wait=2
   while :; do
-    local since; since="$(cat "$STATE/since" 2>/dev/null || true)"
+    # the card says when you were last around; keep it no older than a day
+    if ! card_fresh && (( $(age_of "$STATE/.republish") > 3600 )); then
+      touch "$STATE/.republish"; ( publish >/dev/null 2>&1 & )
+    fi
+    local since; since="$(head -n 1 "$STATE/since" 2>/dev/null || true)"
     [[ "$since" =~ ^[A-Za-z0-9]{6,32}$ ]] || since="12h"
     echo '{"event":"listening"}'
     while IFS= read -r line; do
@@ -310,12 +693,12 @@ cmd_listen() {
       [[ "$ev" == "message" ]] || continue
       local id msg url
       id="$(printf '%s' "$line" | jq -r '.id // ""')"
-      [[ "$id" =~ ^[A-Za-z0-9]{6,32}$ ]] && printf '%s' "$id" > "$STATE/since"
+      [[ "$id" =~ ^[A-Za-z0-9]{6,32}$ ]] && put "$STATE/since" "$id"
       msg="$(printf '%s' "$line" | jq -r '.message // ""')"
       url="$(printf '%s' "$line" | jq -r '.attachment.url // ""')"
       if [[ "$msg" != PP1:* && "$url" == "$RELAY/"* ]]; then
         # long planes arrive as an attachment on the same relay
-        msg="$(curl -fsSL --max-time 15 --max-filesize 65536 "$url" 2>/dev/null | head -c 65536)"
+        msg="$(curl -fsS --connect-timeout 8 --max-time 15 --max-filesize 65536 "$url" 2>/dev/null | head -c 65536)"
       fi
       [[ "$msg" == PP1:* ]] || continue
       local note; note="$(unpack "$me" "${msg#PP1:}")" || continue
@@ -325,7 +708,7 @@ cmd_listen() {
         ( pong "$me" "$(jq -r .from <<<"$note")" "$(jq -r .id <<<"$note")" >/dev/null 2>&1 & )
       fi
       printf '%s\n' "$note"
-    done < <(curl -sN --max-time 3600 "$RELAY/$t/json?since=$since" 2>/dev/null)
+    done < <(curl -sN --connect-timeout 10 --max-time 3600 "$RELAY/$t/json?since=$since" 2>/dev/null)
     echo '{"event":"offline"}'
     sleep "$wait"
     wait=$(( wait < 60 ? wait * 2 : 60 ))
@@ -333,11 +716,11 @@ cmd_listen() {
 }
 
 case "${1:-}" in
-  detect) cmd_detect ;;
-  setup) cmd_setup ;;
-  check) cmd_check "${2:-}" ;;
-  link) cmd_link ;;
-  reach) cmd_reach "${2:-}" ;;
+  login) cmd_login "${2:-}" ;;
+  logout) cmd_logout ;;
+  status) cmd_status ;;
+  publish) cmd_publish ;;
+  setup) make_key ;;
   send) cmd_send "${2:-}" "${3:-}" "${4:-}" ;;
   listen) cmd_listen "${2:-}" ;;
   ack) cmd_ack "${2:-}" "${3:-}" "${4:-}" "${5:-}" ;;
@@ -348,5 +731,5 @@ case "${1:-}" in
   bind) cmd_bind "${2:-}" ;;
   pack) pack "${2:-}" "${3:-}" "${4:-}" ;;      # for tests
   unpack) unpack "${2:-}" "$(cat)" ;;           # for tests
-  *) die "usage: planes detect|setup|check|link|reach|who|find|ping|send|to|ack|bind|listen" 2 ;;
+  *) die "usage: planes login|logout|status|publish|who|find|ping|send|to|ack|bind|listen" 2 ;;
 esac

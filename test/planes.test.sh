@@ -1,65 +1,199 @@
 #!/usr/bin/env bash
-# bash test/planes.test.sh — seal, sign, open, and refuse, with local keys.
-# Needs age, ssh-keygen and jq. No network: GitHub's key lists are files.
+# bash test/planes.test.sh — sign in, cards, seal, sign, open and refuse.
+# Needs age, ssh-keygen, jq, curl and python3. No network: GitHub is a small
+# local stand-in (test/mockgithub.py) and the relay is never reached.
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
-tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
-export PAPERPLANES_KEYS_URL="file://$tmp/gh/%s.keys"
-mkdir -p "$tmp/gh"
+tmp="$(mktemp -d)"
+python3 "$here/test/mockgithub.py" "$tmp/port" & mock=$!
+trap 'kill $mock 2>/dev/null; rm -rf "$tmp"' EXIT
+for _ in $(seq 50); do [[ -s "$tmp/port" ]] && break; sleep 0.1; done
+base="http://127.0.0.1:$(cat "$tmp/port")"
+export PAPERPLANES_API="$base" PAPERPLANES_GITHUB="$base" PAPERPLANES_RAW_PREFIX="$base/raw" PAPERPLANES_RELAY="http://127.0.0.1:9"
+# a stand-in GitHub CLI: signed in only when FAKE_GH holds a token
+mkdir -p "$tmp/bin"
+printf '#!/usr/bin/env bash\n[[ "$1 $2" == "auth token" && -n "${FAKE_GH:-}" ]] && { echo "$FAKE_GH"; exit 0; }\nexit 1\n' > "$tmp/bin/gh"
+chmod +x "$tmp/bin/gh"
+export PATH="$tmp/bin:$PATH"
 as() { local who="$1"; shift; XDG_STATE_HOME="$tmp/$who" bash "$here/planes" "$@"; }
-as alice setup > "$tmp/gh/alice.keys"
-as bob setup > "$tmp/gh/bob.keys"
-as carol setup > /dev/null
-[[ "$(as alice check alice)" == linked ]]
-[[ "$(as alice check bob)" == unlinked ]]
+ctl() { curl -fsS -X POST --data-binary "$2" "$base/$1" >/dev/null; }
+count() { curl -fsS "$base/_count/$1" | jq -r .count; }
+ok() { printf '  ok  %s\n' "$1"; }
+cardfile() { echo "$tmp/$1/omarchy/paperplanes/cards/$2.json"; }
+age_cache() { touch -d '-2 minutes' "$(cardfile "$1" "$2")"; }
+nope() { if "$@" >/dev/null 2>&1; then echo "FAIL: expected this to fail: $*" >&2; exit 1; fi; }
+
+# ---- signing in
+[[ "$(as alice1 status | jq -r .state)" == signedout ]]; ok "signed out before signing in"
+mkdir -p "$tmp/old/omarchy/paperplanes"; echo '{"user":"alice"}' > "$tmp/old/omarchy/paperplanes/config.json"
+[[ "$(as old status | jq -r .legacy)" == true ]]; ok "a v1 setup is noticed as needing one sign-in"
+
+ctl _next alice
+out="$(as alice1 login --device)"
+[[ "$(head -n 1 <<<"$out" | jq -r .event)" == code && "$(head -n 1 <<<"$out" | jq -r .code)" == WDJB-MJHT ]]
+[[ "$(head -n 1 <<<"$out" | jq -r .url)" == "$base/login/device" ]]
+[[ "$(tail -n 1 <<<"$out" | jq -c '[.event, .user, .card]')" == '["done","alice",true]' ]]
+nope grep -q gho_ <<<"$out"; ok "device sign-in: code, then done; the token is never printed"
+[[ "$(stat -c %a "$tmp/alice1/omarchy/paperplanes/token")" == 600 ]]; ok "token saved with mode 600"
+[[ "$(as alice1 status | jq -c '[.state, .user]')" == '["linked","alice"]' ]]; ok "status: linked"
+
+as alice2 login --device > /dev/null
+[[ "$(count alice)" == 1 ]]; ok "a second computer updates the one card, no duplicate"
+k1="$(cut -d' ' -f1,2 "$tmp/alice1/omarchy/paperplanes/key.pub")"; k2="$(cut -d' ' -f1,2 "$tmp/alice2/omarchy/paperplanes/key.pub")"
+ctl _user zed
+card="$(as zed who alice >/dev/null; cat "$(cardfile zed alice)")"
+[[ "$(jq -r '.keys | length' <<<"$card")" == 2 && "$(jq -r '.keys[0]' <<<"$card")" == "$k2" && "$(jq -r '.keys[1]' <<<"$card")" == "$k1" ]]
+ok "publish merges keys across two computers, newest first"
+as alice1 publish > /dev/null; as alice1 publish > /dev/null
+[[ "$(count alice)" == 1 ]]; ok "publishing again never makes a second card"
+
+ctl _next bob; as bob login --device > /dev/null
+ctl _next carol; as carol login --device > /dev/null
+
+# ---- sign-in going wrong
+ctl _next '!denied'; [[ "$(as dan login --device | tail -n 1 | jq -r .reason)" == denied ]]; ok "denied"
+ctl _next '!expired'; [[ "$(as dan login --device | tail -n 1 | jq -r .reason)" == expired ]]; ok "expired code"
+ctl _next '!noscope'; [[ "$(as dan login --device | tail -n 1 | jq -r .reason)" == noscope ]]; ok "a token without gist permission is refused"
+[[ ! -e "$tmp/dan/omarchy/paperplanes/token" ]]
+[[ "$(PAPERPLANES_GITHUB=http://127.0.0.1:9 as dan login --device | tail -n 1 | jq -r .reason)" == offline ]]; ok "offline"
+[[ "$(as dan status | jq -r .state)" == signedout ]]
+
+# ---- the GitHub CLI's sign-in
+ctl _token '{"token":"gho_henry0000000000000000","user":"henry","scopes":"gist, read:org, repo"}'
+out="$(FAKE_GH=gho_henry0000000000000000 as henry login)"
+[[ "$(jq -sc 'map(.event)' <<<"$out")" == '["done"]' && "$(jq -r .user <<<"$out")" == henry ]]
+[[ ! -e "$tmp/henry/omarchy/paperplanes/token" && "$(jq -r .via "$tmp/henry/omarchy/paperplanes/auth.json")" == gh ]]
+[[ "$(FAKE_GH=gho_henry0000000000000000 as henry status | jq -r .state)" == linked ]]
+[[ "$(as henry status | jq -r .state)" == signedout ]]; ok "gh with gist permission: used directly, its token never copied"
+ctl _token '{"token":"gho_ivy00000000000000000000","user":"ivy","scopes":"read:org, repo"}'
+ctl _next ivy
+out="$(FAKE_GH=gho_ivy00000000000000000000 as ivy login)"
+[[ "$(jq -sc 'map(.event)' <<<"$out")" == '["note","code","done"]' ]]; ok "gh without gist permission falls back to the device code"
+
+# ---- who has it
+[[ "$(as bob who alice | cut -d' ' -f1)" == yes ]]
+[[ "$(as bob who alice | cut -d' ' -f2)" =~ ^[0-9]{10}$ ]]; ok "who: yes, with when they were last seen"
+ctl _user dave
+[[ "$(as bob who dave)" == noplanes ]]; ok "who: noplanes"
+[[ "$(as bob who nobody-here)" == nouser ]]; ok "who: nouser"
+[[ "$(as bob who 'a;b')" == nouser ]]
+mallory_key="$(cut -d' ' -f1,2 "$tmp/carol/omarchy/paperplanes/key.pub")"
+forged() { jq -nc --arg u "$1" --arg k "$mallory_key" '{app:"paperplanes", v:2, user:$u, keys:[$k], seen:1}'; }
+# (served from eve's own gist address, so only the owner check can catch it)
+ctl _inject "$(jq -nc --arg c "$(forged eve)" --arg r "$base/raw/eve/{id}/raw/paperplanes.json" '{list_for:"eve", owner:"mallory", content:$c, raw_url:$r}')"
+[[ "$(as bob who eve)" == noplanes ]]; ok "a card in a gist someone else owns is rejected"
+ctl _inject "$(jq -nc --arg c "$(forged frank)" --arg r "$base/raw/mallory/{id}/raw/paperplanes.json" '{list_for:"frank", owner:"frank", content:$c, raw_url:$r}')"
+[[ "$(as bob who frank)" == noplanes ]]; ok "a card served from outside the owner's gist address is rejected"
+ctl _inject "$(jq -nc --arg c "$(forged alice)" '{list_for:"gina", owner:"gina", content:$c}')"
+[[ "$(as bob who gina)" == noplanes ]]; ok "a card that names someone else is rejected"
+# every other way a card can be wrong: each one is refused outright
+inject_card() { ctl _user "$1"; ctl _inject "$(jq -nc --arg u "$1" --arg c "$2" '{list_for:$u, owner:$u, content:$c}')"; }
+good_key="$mallory_key"
+other_key="$(cut -d' ' -f1,2 "$tmp/bob/omarchy/paperplanes/key.pub")"
+inject_card wrongapp "$(jq -nc --arg k "$good_key" '{app:"notplanes", v:2, user:"wrongapp", keys:[$k]}')"
+[[ "$(as bob who wrongapp)" == noplanes ]]; ok "a card for another app is rejected"
+inject_card wrongv "$(jq -nc --arg k "$good_key" '{app:"paperplanes", v:1, user:"wrongv", keys:[$k]}')"
+[[ "$(as bob who wrongv)" == noplanes ]]; ok "a card with the wrong version field is rejected"
+inject_card rsakey "$(jq -nc --arg k "$good_key" '{app:"paperplanes", v:2, user:"rsakey", keys:[$k, "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7"]}')"
+[[ "$(as bob who rsakey)" == noplanes ]]; ok "a card with a non-ed25519 key is rejected whole"
+inject_card comment "$(jq -nc --arg k "$good_key me@laptop" '{app:"paperplanes", v:2, user:"comment", keys:[$k]}')"
+[[ "$(as bob who comment)" == noplanes ]]; ok "a key with anything after it is rejected"
+nine="$(for i in $(seq 9); do ssh-keygen -q -t ed25519 -N "" -f "$tmp/k$i" </dev/null >/dev/null; cut -d' ' -f1,2 "$tmp/k$i.pub"; done | jq -Rsc 'split("\n") | map(select(length > 0))')"
+inject_card toomany "$(jq -nc --argjson k "$nine" '{app:"paperplanes", v:2, user:"toomany", keys:$k}')"
+[[ "$(as bob who toomany)" == noplanes ]]; ok "a card with more than 8 keys is rejected"
+inject_card eight "$(jq -nc --argjson k "$nine" '{app:"paperplanes", v:2, user:"eight", keys:$k[0:8]}')"
+[[ "$(as bob who eight | cut -d' ' -f1)" == yes ]]; ok "8 keys is fine"
+inject_card nokeys "$(jq -nc '{app:"paperplanes", v:2, user:"nokeys", keys:[]}')"
+[[ "$(as bob who nokeys)" == noplanes ]]; ok "a card with no keys is rejected"
+inject_card badjson '{"app":"paperplanes","v":2,"user":"badjson","keys":["'"$good_key"'"]'
+[[ "$(as bob who badjson)" == noplanes ]]; ok "malformed card JSON is rejected"
+inject_card badseen "$(jq -nc --arg k "$good_key" '{app:"paperplanes", v:2, user:"badseen", keys:[$k], seen:"yesterday"}')"
+[[ "$(as bob who badseen)" == noplanes ]]; ok "a card with odd fields is rejected"
+printf '%s' '{"text":"hi"}' > "$tmp/hi.json"
+for u in wrongapp rsakey toomany badjson; do nope as carol pack carol "$u" "$tmp/hi.json"; done; ok "and nothing is ever sealed to one"
+
+# offline and rate limited: clear answers, no hanging
+[[ "$(PAPERPLANES_API=http://127.0.0.1:9 as zed who carol 2>&1 >/dev/null)" == offline ]]
+nope env PAPERPLANES_API=http://127.0.0.1:9 XDG_STATE_HOME="$tmp/zed" bash "$here/planes" who carol
+[[ "$(PAPERPLANES_API=http://127.0.0.1:9 as zed pack zed carol "$tmp/hi.json" 2>&1 >/dev/null)" == offline ]]; ok "offline: who and sealing say offline"
+[[ "$(PAPERPLANES_API=http://127.0.0.1:9 as bob status | jq -r .state)" == offline ]]; ok "offline: status says offline, still signed in"
+[[ "$(as bob status | jq -r .state)" == linked ]]
+ctl _limit on
+[[ "$(as zed who henry 2>&1 >/dev/null)" == ratelimited ]]; ok "rate limited: who says so"
+ctl _limit off
+nope as carol pack carol eve "$tmp/hi.json"; ok "nothing is sealed to a forged card"
+
+# ---- sealing, signing, opening
 printf '%s' '{"text":"سلام <img src=x> hi","paper":"rose","stamp":"kiss"}' > "$tmp/n.json"
-sealed="$(as alice pack alice bob "$tmp/n.json")"
+sealed="$(as alice1 pack alice bob "$tmp/n.json")"
 out="$(printf '%s' "$sealed" | as bob unpack bob)"
-[[ "$(jq -r .from <<<"$out")" == alice ]]
-[[ "$(jq -r .text <<<"$out")" == "سلام <img src=x> hi" ]]
-[[ "$(jq -r .paper <<<"$out")" == rose ]]
-[[ "$(jq -r .stamp <<<"$out")" == kiss ]]
-# a stamp that isn't a plain name doesn't survive the trip
+[[ "$(jq -r .event <<<"$out")" == plane && "$(jq -r .from <<<"$out")" == alice ]]
+[[ "$(jq -r .text <<<"$out")" == "سلام <img src=x> hi" && "$(jq -r .paper <<<"$out")" == rose && "$(jq -r .stamp <<<"$out")" == kiss ]]
+ok "seal and verify round trip, stamp included"
+out2="$(as alice2 pack alice bob "$tmp/n.json" | as bob unpack bob)"
+[[ "$(jq -r .from <<<"$out2")" == alice ]]; ok "a plane from her other computer verifies too"
 printf '%s' '{"text":"x","stamp":"<b>KISS</b>"}' > "$tmp/s.json"
-[[ "$(as alice pack alice bob "$tmp/s.json" | as bob unpack bob | jq -r .stamp)" == "" ]]
-[[ "$(jq -r .event <<<"$out")" == plane ]]
-ref="$(jq -r .id <<<"$out")"
-# a receipt goes back, and only real states for real ids are accepted
-jq -nc --arg ref "$ref" '{kind:"ack", ref:$ref, state:"landed"}' > "$tmp/ack.json"
-ack="$(as bob pack bob alice "$tmp/ack.json")"
-got="$(printf '%s' "$ack" | as alice unpack alice)"
-[[ "$(jq -r .event <<<"$got")" == ack && "$(jq -r .state <<<"$got")" == landed && "$(jq -r .ref <<<"$got")" == "$ref" && "$(jq -r .from <<<"$got")" == bob ]]
-jq -nc '{kind:"ack", ref:"zz", state:"landed"}' > "$tmp/bad.json"
-[[ -z "$(as bob pack bob alice "$tmp/bad.json" | as alice unpack alice || true)" ]]
-jq -nc --arg ref "$ref" '{kind:"ack", ref:$ref, state:"deleted"}' > "$tmp/bad.json"
-[[ -z "$(as bob pack bob alice "$tmp/bad.json" | as alice unpack alice || true)" ]]
-# the same plane twice is dropped
-[[ -z "$(printf '%s' "$sealed" | as bob unpack bob || true)" ]]
-# only bob can open it
-[[ -z "$(printf '%s' "$sealed" | as carol unpack bob || true)" ]]
-# carol can't pass a plane off as alice's
-forged="$(as carol pack alice bob "$tmp/n.json")"
-[[ -z "$(printf '%s' "$forged" | as bob unpack bob || true)" ]]
-# a plane for someone else isn't shown, even if it could be opened
+[[ "$(as alice1 pack alice bob "$tmp/s.json" | as bob unpack bob | jq -r .stamp)" == "" ]]
+printf '%s' '{"text":"x","stamp":"kiss me"}' > "$tmp/s.json"
+[[ "$(as alice1 pack alice bob "$tmp/s.json" | as bob unpack bob | jq -r .stamp)" == "" ]]; ok "junk stamps are dropped"
 for_alice="$(as bob pack bob alice "$tmp/n.json")"
-[[ -z "$(printf '%s' "$for_alice" | as bob unpack bob || true)" ]]
-# names are checked before they are used
-! as alice send alice 'bob;rm -rf ~' "$tmp/n.json" 2>/dev/null
-! as alice check '../etc' 2>/dev/null
-# who has keys
-[[ "$(as alice who bob)" == yes ]]
-[[ "$(as alice who nobody-here)" == nouser ]]
-: > "$tmp/gh/dave.keys"
-[[ "$(as alice who dave)" == nokeys ]]
-[[ "$(as alice who 'a;b')" == nouser ]]
+[[ "$(printf '%s' "$for_alice" | as alice1 unpack alice | jq -r .from)" == bob ]]
+[[ "$(printf '%s' "$for_alice" | as alice2 unpack alice | jq -r .from)" == bob ]]; ok "every computer on the card can open a plane"
+
+# a computer added after bob looked: one fresh look finds it, but not more than once a minute
+ctl _next alice; as alice3 login --device > /dev/null
+late="$(as alice3 pack alice bob "$tmp/n.json")"
+touch "$(cardfile bob alice)"   # bob looked at her card just now, before alice3 was on it
+[[ -z "$(printf '%s' "$late" | as bob unpack bob || true)" ]]; ok "an unknown key right after a look is not refetched (no refetch storms)"
+age_cache bob alice
+[[ "$(printf '%s' "$late" | as bob unpack bob | jq -r .from)" == alice ]]; ok "an unknown key earns one fresh look at the sender's card"
+
+# receipts, replays, forgeries
+ref="$(jq -r .id <<<"$out")"
+jq -nc --arg ref "$ref" '{kind:"ack", ref:$ref, state:"landed"}' > "$tmp/ack.json"
+got="$(as bob pack bob alice "$tmp/ack.json" | as alice1 unpack alice)"
+[[ "$(jq -r .event <<<"$got")" == ack && "$(jq -r .state <<<"$got")" == landed && "$(jq -r .ref <<<"$got")" == "$ref" ]]
+jq -nc '{kind:"ack", ref:"zz", state:"landed"}' > "$tmp/bad.json"
+[[ -z "$(as bob pack bob alice "$tmp/bad.json" | as alice1 unpack alice || true)" ]]
+jq -nc --arg ref "$ref" '{kind:"ack", ref:$ref, state:"deleted"}' > "$tmp/bad.json"
+[[ -z "$(as bob pack bob alice "$tmp/bad.json" | as alice1 unpack alice || true)" ]]; ok "receipts"
+[[ -z "$(printf '%s' "$sealed" | as bob unpack bob || true)" ]]; ok "the same plane twice is dropped"
+[[ -z "$(printf '%s' "$sealed" | as carol unpack bob || true)" ]]; ok "only the recipient can open it"
+age_cache bob alice
+forged_plane="$(as carol pack alice bob "$tmp/n.json")"
+[[ -z "$(printf '%s' "$forged_plane" | as bob unpack bob || true)" ]]; ok "carol can't pass a plane off as alice's"
+[[ -z "$(as bob pack bob alice "$tmp/n.json" | as bob unpack bob || true)" ]]; ok "a plane for someone else isn't shown"
+nope as alice1 send alice 'bob;rm -rf ~' "$tmp/n.json"; ok "names are checked before use"
+
 # ping and pong
 echo '{"kind":"ping"}' > "$tmp/ping.json"
-ping="$(as alice pack alice bob "$tmp/ping.json")"
-got="$(printf '%s' "$ping" | as bob unpack bob)"
+got="$(as alice1 pack alice bob "$tmp/ping.json" | as bob unpack bob)"
 [[ "$(jq -r .event <<<"$got")" == ping && "$(jq -r .from <<<"$got")" == alice ]]
 jq -nc --arg r "$(jq -r .id <<<"$got")" '{kind:"pong", ref:$r}' > "$tmp/pong.json"
-got2="$(as bob pack bob alice "$tmp/pong.json" | as alice unpack alice)"
-[[ "$(jq -r .event <<<"$got2")" == pong && "$(jq -r .ref <<<"$got2")" == "$(jq -r .id <<<"$got")" ]]
-# a terminal throw needs setup first
-! as carol to bob hello 2>/dev/null
+got2="$(as bob pack bob alice "$tmp/pong.json" | as alice1 unpack alice)"
+[[ "$(jq -r .event <<<"$got2")" == pong && "$(jq -r .ref <<<"$got2")" == "$(jq -r .id <<<"$got")" ]]; ok "ping and pong"
+
+# ---- signing out
+as alice2 logout > /dev/null
+[[ "$(as alice2 status | jq -r .state)" == signedout ]]
+rm -f "$(cardfile zed alice)"
+keys="$(as zed who alice >/dev/null; jq -r '.keys[]' "$(cardfile zed alice)")"
+nope grep -qxF "$k2" <<<"$keys"
+grep -qxF "$k1" <<<"$keys"; ok "signing out takes only this computer off the card"
+as alice1 logout > /dev/null; as alice3 logout > /dev/null
+[[ "$(count alice)" == 0 ]]; rm -f "$(cardfile zed alice)"
+[[ "$(as zed who alice)" == noplanes ]]; ok "the last computer out removes the card"
+
+# ---- nothing leaks, everything private
+st="$tmp/bob/omarchy/paperplanes"
+[[ "$(stat -c %a "$st")" == 700 && "$(stat -c %a "$st/key")" == 600 && "$(stat -c %a "$st/auth.json")" == 600 && "$(stat -c %a "$st/token")" == 600 ]]
+for f in "$st"/cards/*.json "$st/published"; do [[ "$(stat -c %a "$f")" == 600 ]]; done; ok "state folder 700, every file in it 600"
+tok="$(cat "$st/token")"
+[[ -z "$(grep -rlF "$tok" "$tmp" --exclude=token 2>/dev/null || true)" ]]; ok "the token is nowhere but its own file"
+out="$( (as bob status; as bob who alice; as bob publish; PAPERPLANES_API=http://127.0.0.1:9 as bob publish) 2>&1 || true)"
+nope grep -qF "$tok" <<<"$out"; ok "and never in output or error text"
+
+# ---- the rest
+nope as zed to bob hello; ok "a terminal throw needs signing in first"
+[[ -z "$(grep -nE 'curl[^#]*\$\{?(tok|TOK)' "$here/planes" | grep -v '@<(printf' || true)" ]]; ok "the token never goes on a command line"
 echo "planes: all tests passed"

@@ -40,46 +40,63 @@ Item {
 
   // ---------------------------------------------------------------- who you are
 
+  // You are your GitHub name, proved by signing in to GitHub once with only
+  // gist permission. The helper keeps the token; this side never sees it.
   property string user: ""
   property var friends: []          // the names you have thrown to, newest first
   property string paper: "airmail"
-  property string pubKey: ""
-  // unknown | checking | linked | unlinked | offline | missing
-  property string linkState: "unknown"
+  // checking | signedout | linked | offline | missing
+  property string linkState: "checking"
   property string missingTool: ""
-  property bool linking: false
-  property string linkError: ""
+  property bool migrating: false     // set up with v1's SSH key; needs one sign-in
+  property string signedOutReason: "" // revoked | noscope, when GitHub took it back
+  // "" | starting | code | error
+  property string loginState: ""
+  property string loginCode: ""
+  property string loginUrl: ""
+  property string loginError: ""     // expired | denied | offline | ratelimited | noscope | app | failed
+  property bool codeCopied: false
   property bool configLoaded: false
 
   function validName(n) { return /^[A-Za-z0-9]([A-Za-z0-9]|-[A-Za-z0-9]){0,38}$/.test(String(n || "")) }
 
-  function setUser(name) {
-    name = String(name || "").trim().replace(/^@/, "")
-    if (!validName(name)) return false
-    user = name
-    linkState = "unknown"
-    saveConfig()
-    check()
-    return true
-  }
+  // where we stand with GitHub; also the one way to retry after offline
   function check() {
-    if (!validName(user) || checkProc.running) return
-    linkState = "checking"
-    checkProc.command = ["bash", helper, "check", user]
-    checkProc.running = true
+    if (statusProc.running || loginProc.running) return
+    // once we know who you are, a re-check happens quietly (the listener keeps going)
+    if (!validName(user)) linkState = "checking"
+    statusProc.running = true
   }
-  function link() {
-    if (linkProc.running) return
-    linking = true
-    linkError = ""
-    linkProc.running = true
+  function login() {
+    if (loginProc.running) return
+    loginState = "starting"
+    loginError = ""
+    loginCode = ""
+    codeCopied = false
+    loginProc.running = true
   }
-  function copyKey() {
-    if (!pubKey) return
-    copyProc.command = ["wl-copy", "--", pubKey]
+  // the one retry button: sign in again after a failed sign-in, check again otherwise
+  function retry() {
+    if (loginState === "error" || linkState === "signedout") login()
+    else check()
+  }
+  function cancelLogin() {
+    if (loginProc.running) loginProc.running = false
+    loginState = ""
+    loginCode = ""
+  }
+  function openLogin() { Qt.openUrlExternally(loginUrl || "https://github.com/login/device") }
+  function copyCode() {
+    if (!/^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(loginCode)) return
+    copyProc.command = ["wl-copy", "--", loginCode]
     copyProc.running = true
+    codeCopied = true
   }
-  function openGitHubKeys() { Qt.openUrlExternally("https://github.com/settings/ssh/new") }
+  function logout() {
+    if (logoutProc.running) return
+    cancelLogin()
+    logoutProc.running = true
+  }
 
   function rememberFriend(name) {
     var next = [name]
@@ -99,69 +116,99 @@ Item {
       var o = null
       try { o = JSON.parse(text()) } catch (e) { o = null }
       if (o && typeof o === "object") {
-        if (root.validName(o.user)) root.user = o.user
         if (Array.isArray(o.friends)) root.friends = o.friends.filter(root.validName).slice(0, 12)
         if (typeof o.paper === "string" && Flight.PAPERS[o.paper]) root.paper = o.paper
         if (Array.isArray(o.known)) root.known = o.known.filter(root.validName).slice(0, 200)
       }
       root.configLoaded = true
-      root.boot()
+      root.check()
     }
-    onLoadFailed: { root.configLoaded = true; root.boot() }
+    onLoadFailed: { root.configLoaded = true; root.check() }
   }
+  // who you are lives with the helper (auth.json), not here
   function saveConfig() {
-    configFile.setText(JSON.stringify({ user: user, friends: friends, paper: paper, known: known }, null, 2) + "\n")
-  }
-
-  function boot() {
-    var fromSettings = String(setting("githubUser", ""))
-    if (!user && validName(fromSettings)) user = fromSettings
-    setupProc.running = true
-    if (!user) detectProc.running = true
+    configFile.setText(JSON.stringify({ friends: friends, paper: paper, known: known }, null, 2) + "\n")
   }
 
   Process {
-    id: setupProc
-    command: ["bash", root.helper, "setup"]
-    stdout: StdioCollector { id: setupOut }
+    id: statusProc
+    command: ["bash", root.helper, "status"]
+    stdout: StdioCollector { id: statusOut }
     onExited: function(code) {
-      if (code === 4) { root.linkState = "missing"; root.missingTool = "ssh-keygen"; return }
-      root.pubKey = String(setupOut.text || "").trim().split("\n")[0]
-      if (root.user) root.check()
+      var o = null
+      try { o = JSON.parse(String(statusOut.text || "").trim().split("\n").pop()) } catch (e) { o = null }
+      if (!o || typeof o !== "object") { root.linkState = "offline"; return }
+      if (o.state === "missing") { root.missingTool = /^[a-z-]{1,20}$/.test(String(o.tool)) ? o.tool : "age"; root.linkState = "missing"; return }
+      if (o.state === "signedout") {
+        root.user = ""
+        root.migrating = o.legacy === true
+        root.signedOutReason = o.reason === "revoked" || o.reason === "noscope" ? o.reason : ""
+        root.linkState = "signedout"
+        return
+      }
+      if ((o.state === "linked" || o.state === "offline") && root.validName(o.user)) {
+        root.user = o.user
+        root.migrating = false
+        root.signedOutReason = ""
+        root.linkState = o.state
+        return
+      }
+      root.linkState = "offline"
     }
   }
+
   Process {
-    id: detectProc
-    command: ["bash", root.helper, "detect"]
-    stdout: StdioCollector { id: detectOut }
+    id: loginProc
+    command: ["bash", root.helper, "login"]
+    stdout: SplitParser {
+      onRead: function(line) {
+        if (!line || line.length > 4000) return
+        var o = null
+        try { o = JSON.parse(line) } catch (e) { return }
+        if (!o || typeof o !== "object") return
+        if (o.event === "code" && /^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(String(o.code))) {
+          root.loginCode = o.code
+          root.loginUrl = /^https:\/\/github\.com\/[A-Za-z0-9\/._-]*$/.test(String(o.url)) ? o.url : "https://github.com/login/device"
+          root.loginState = "code"
+          // paste-ready the moment GitHub's page opens
+          root.copyCode()
+          root.openLogin()
+        } else if (o.event === "done" && root.validName(o.user)) {
+          root.user = o.user
+          root.loginState = ""
+          root.loginCode = ""
+          root.migrating = false
+          root.signedOutReason = ""
+          root.linkState = "linked"
+          root.saveConfig()
+        } else if (o.event === "error") {
+          var r = String(o.reason || "")
+          if (/^missing:[a-z-]{1,20}$/.test(r)) { root.missingTool = r.slice(8); root.loginState = ""; root.linkState = "missing"; return }
+          root.loginError = /^(expired|denied|offline|ratelimited|noscope|app)$/.test(r) ? r : "failed"
+          root.loginState = "error"
+        }
+      }
+    }
     onExited: function(code) {
-      var who = String(detectOut.text || "").trim()
-      if (!root.user && root.validName(who)) root.setUser(who)
+      if (root.loginState === "starting" || root.loginState === "code") {
+        // ended without a word: cancelled, or something broke
+        if (code !== 0 && code !== 143 && code !== 15) { root.loginError = "failed"; root.loginState = "error" }
+        else if (root.linkState !== "linked") root.loginState = ""
+      }
     }
   }
+
   Process {
-    id: checkProc
-    stdout: StdioCollector { id: checkOut }
-    stderr: StdioCollector { id: checkErr }
-    onExited: function(code) {
-      var out = String(checkOut.text || "").trim()
-      if (code === 0 && (out === "linked" || out === "unlinked")) root.linkState = out
-      else if (code === 4) { root.linkState = "missing"; root.missingTool = String(checkErr.text || "").trim().replace("missing:", "") }
-      else root.linkState = "offline"
+    id: logoutProc
+    command: ["bash", root.helper, "logout"]
+    onExited: function() {
+      root.user = ""
+      root.migrating = false
+      root.signedOutReason = ""
+      root.linkState = "signedout"
+      root.quickOpen = false
     }
   }
-  Process {
-    id: linkProc
-    command: ["bash", root.helper, "link"]
-    stderr: StdioCollector { id: linkErr }
-    onExited: function(code) {
-      root.linking = false
-      if (code === 0) { root.linkError = ""; recheck.restart() }
-      else root.linkError = String(linkErr.text || "").trim() || "ghfailed"
-    }
-  }
-  // GitHub takes a moment to list a new key
-  Timer { id: recheck; interval: 2500; onTriggered: root.check() }
   Process { id: copyProc }
 
   // ---------------------------------------------------------------- the desktop
@@ -277,7 +324,8 @@ Item {
   // ---------------------------------------------------------------- listening
 
   property bool listening: false
-  readonly property bool shouldListen: linkState === "linked" && validName(user)
+  // offline still listens: the helper keeps trying, and the first answer puts us right
+  readonly property bool shouldListen: (linkState === "linked" || linkState === "offline") && validName(user)
   onShouldListenChanged: listenProc.running = shouldListen
 
   Process {
@@ -289,7 +337,7 @@ Item {
         var o = null
         try { o = JSON.parse(line) } catch (e) { return }
         if (!o || typeof o !== "object") return
-        if (o.event === "listening") { root.listening = true; return }
+        if (o.event === "listening") { root.listening = true; if (root.linkState === "offline") root.check(); return }
         if (o.event === "offline") { root.listening = false; return }
         if (root.validName(o.from) && o.event !== "pong") root.markKnown(o.from)
         if (o.event === "ack") { root.receipt(o); return }
@@ -319,7 +367,7 @@ Item {
     sendError = ""
     openNote = null
     composerOpen = true
-    if (linkState === "offline" || linkState === "unknown") check()
+    if (linkState === "offline") check()
   }
   function closeComposer() { composerOpen = false }
 
@@ -359,7 +407,8 @@ Item {
       } else {
         root.sendState = "error"
         var e = String(sendErr.text || "").trim().split("\n").pop()
-        root.sendError = /^(nokeys|offline|baduser|nokey|sign|seal|badnote|missing:[a-z-]+)$/.test(e) ? e : "failed"
+        root.sendError = /^(noplanes|nouser|offline|ratelimited|baduser|nokey|sign|seal|badnote|missing:[a-z-]+)$/.test(e) ? e : "failed"
+        if (e === "noplanes" || e === "nouser") root.setPerson(root.lastSentTo, e)
       }
     }
   }
@@ -382,14 +431,17 @@ Item {
   }
 
   // What we know about a name you are typing:
-  //   checking | online | installed | unknown | nokeys | nouser | offline | you
+  //   checking | online | installed | noplanes | nouser | offline | limited | you
+  // installed and noplanes come from their card (a paperplanes.json gist);
+  // online is their computer answering a sealed knock right now.
   property var people: ({})
   property int peopleRev: 0
   function person(n) { peopleRev; return people[String(n || "").toLowerCase()] || null }
-  function setPerson(n, state) {
+  function setPerson(n, state, seen) {
+    if (!validName(n)) return
     var next = {}
     for (var k in people) next[k] = people[k]
-    next[String(n).toLowerCase()] = { state: state, at: Date.now() }
+    next[String(n).toLowerCase()] = { state: state, at: Date.now(), seen: seen || 0 }
     people = next
     peopleRev++
   }
@@ -400,7 +452,7 @@ Item {
     if (!validName(n)) return
     if (n.toLowerCase() === String(user).toLowerCase()) { setPerson(n, "you"); return }
     var p = person(n)
-    if (p && p.state !== "checking" && p.state !== "offline" && Date.now() - p.at < 90000) return
+    if (p && p.state !== "checking" && p.state !== "offline" && p.state !== "limited" && Date.now() - p.at < 90000) return
     if (p && p.state === "checking" && lookingUp.toLowerCase() === n.toLowerCase()) return
     lookingUp = n
     setPerson(n, "checking")
@@ -413,16 +465,22 @@ Item {
     id: whoProc
     property string name: ""
     stdout: StdioCollector { id: whoOut }
+    stderr: StdioCollector { id: whoErr }
     onExited: function(code) {
       var n = whoProc.name
       if (n !== root.lookingUp) return
       var out = String(whoOut.text || "").trim()
-      if (code !== 0) { root.setPerson(n, "offline"); return }
-      if (out === "nouser" || out === "nokeys") { root.setPerson(n, out); return }
-      if (out !== "yes") { root.setPerson(n, "offline"); return }
-      // they could have it: knock and see if their computer answers
-      if (!root.listening || !root.validName(root.user)) { root.setPerson(n, root.isKnown(n) ? "installed" : "unknown"); return }
+      if (code !== 0) { root.setPerson(n, String(whoErr.text || "").trim() === "ratelimited" ? "limited" : "offline"); return }
+      if (out === "nouser" || out === "noplanes") { root.setPerson(n, out); return }
+      var m = /^yes (\d{1,12})$/.exec(out)
+      if (!m) { root.setPerson(n, "offline"); return }
+      var seen = Number(m[1])
+      root.markKnown(n)
+      // they have it: knock and see whether their computer is on right now
+      if (!root.listening || !root.validName(root.user)) { root.setPerson(n, "installed", seen); return }
+      root.setPerson(n, "checking", seen)
       pingProc.name = n
+      pingProc.seen = seen
       pingProc.command = ["bash", root.helper, "ping", root.user, n]
       pingProc.running = true
     }
@@ -430,28 +488,31 @@ Item {
   Process {
     id: pingProc
     property string name: ""
+    property real seen: 0
     stdout: StdioCollector { id: pingOut }
     onExited: function(code) {
       var m = /^pinged ([0-9a-f]{8,64})/.exec(String(pingOut.text || "").trim())
-      if (code !== 0 || !m) { root.setPerson(pingProc.name, root.isKnown(pingProc.name) ? "installed" : "unknown"); return }
+      if (code !== 0 || !m) { root.setPerson(pingProc.name, "installed", pingProc.seen); return }
       root.pingRef = m[1]
       pongWait.name = pingProc.name
+      pongWait.seen = pingProc.seen
       pongWait.restart()
     }
   }
   Timer {
     id: pongWait
     property string name: ""
+    property real seen: 0
     interval: 7000
     onTriggered: {
       var p = root.person(name)
-      if (p && p.state === "checking") root.setPerson(name, root.isKnown(name) ? "installed" : "unknown")
+      if (p && p.state === "checking") root.setPerson(name, "installed", seen)
     }
   }
   function gotPong(o) {
     if (!validName(o.from)) return
     markKnown(o.from)
-    if (o.ref === pingRef) setPerson(o.from, "online")
+    if (o.ref === pingRef) { pongWait.stop(); setPerson(o.from, "online") }
   }
 
   // names for what you've typed: friends first, then GitHub
@@ -532,7 +593,7 @@ Item {
 
   property bool quickOpen: false
   function quick() {
-    if (linkState !== "linked") { compose(""); return }
+    if (linkState !== "linked" && linkState !== "offline") { compose(""); return }
     sendState = ""
     sendError = ""
     quickOpen = true
@@ -632,7 +693,8 @@ Item {
   }
   readonly property string barState: {
     if (linkState === "missing") return "broken"
-    if (linkState !== "linked") return "setup"
+    if (linkState === "checking" && !user) return "setup"
+    if (linkState !== "linked" && linkState !== "offline") return "setup"
     if (flying) return "incoming"
     if (unreadCount > 0) return "unread"
     if (sendState === "sending") return "sending"

@@ -13,7 +13,7 @@ omarchy plugin add https://github.com/itscallssh/omarchy-paperplanes --enable
 omarchy bar put io.github.itscallssh.paperplanes --section right
 ```
 
-It needs `age`, `jq`, `curl` and `ssh-keygen` (`sudo pacman -S age` if you don't have it).
+It needs `age`, `jq`, `curl` and `ssh-keygen` (`sudo pacman -S age` if you don't have it), and a GitHub account.
 
 ## Update
 
@@ -23,7 +23,16 @@ omarchy plugin update io.github.itscallssh.paperplanes --yes && omarchy restart 
 
 ## First time
 
-Click the plane in the bar. Paper Planes asks for your GitHub name (it fills it in from the GitHub CLI when it can) and makes a key for this computer. Add that key to your GitHub account with one click (**Add with GitHub CLI**), or copy it and add it at github.com/settings/keys. That's all.
+Click the plane in the bar and press **Sign in with GitHub**.
+
+- If you use the GitHub CLI (`gh`) and it's signed in with gist permission (it is by default), that's it: you're done.
+- Otherwise GitHub's sign-in page opens and a short code is already copied for you. Paste it, press **Authorize**, and the sheet turns into a letter to write.
+
+Paper Planes asks for **gist permission only**, and uses nothing else even when it borrows the GitHub CLI's sign-in. No SSH keys to add, nothing to copy.
+
+From the terminal: `planes login` (or `planes login --device` to skip the GitHub CLI).
+
+**Coming from 1.x?** Sign in once; that's the whole migration. The old "Paper Planes" key in your GitHub SSH keys isn't used any more, and you can delete it at github.com/settings/keys.
 
 ## Using it
 
@@ -34,7 +43,7 @@ Click the plane in the bar. Paper Planes asks for your GitHub name (it fills it 
 ```
 
 - Names come up as you type: people you've thrown to first, then everyone on GitHub, with their picture. **Tab** or **Enter** picks one.
-- As soon as you've picked someone you can see whether they can catch it: **online**, **has Paper Planes**, or **hasn't installed it yet**. For someone who hasn't, **Copy invite** copies a short note with the one-line install for them to paste. A plane you throw anyway waits 12 hours, so it still lands if they install it today.
+- As soon as you've picked someone you can see whether they can catch it: **online** (their computer answered just now), **has Paper Planes**, or **hasn't installed it yet**. For someone who hasn't, **Copy invite** copies a short note with the one-line install for them to paste. Once they've installed it and signed in, you can throw.
 - **Shift+Enter** opens the full sheet, where you pick the paper, write something longer, and press a rubber stamp at the foot of it: a kiss, a laugh, a flower, a heart, or IMPORTANT, THANKS, SECRET. Press it again to lift it off.
 - The first time, the quick throw offers **Add Super+Shift+P**. It adds one line to `~/.config/hypr/bindings.conf`:
   `bindd = SUPER SHIFT, P, Throw a paper plane, exec, omarchy-shell shell toggle io.github.itscallssh.paperplanes`
@@ -56,13 +65,14 @@ git log -1 --format=%s | planes to tobi
 - You get a notification when a plane is coming in for you, when yours lands on their desktop, and when they open it. Receipts are sealed and signed like planes, so they can't be faked.
 - The bar icon shows what's happening: not set up, offline, sending, still in the air, landed (green dot), opened, or planes waiting for you (red seal with a count).
 
-The person you throw to needs Paper Planes too (the quick throw tells you when they don't). Planes are held for 12 hours, so one thrown while they're away lands when they come back.
+The person you throw to needs Paper Planes too (the quick throw tells you when they don't). Planes are held for 12 hours, so one thrown while they're away lands when they come back. Signed in on several computers? Planes land on all of them, and any of them can throw.
 
 ## How it works, and what it can see
 
-- To see whether someone has Paper Planes, your computer sends theirs a sealed, signed knock and theirs answers the same way. Nothing about it is public. Name suggestions come from GitHub's public user search, and pictures from github.com.
-- Your identity is your GitHub name. Each computer has its own plane key in `~/.local/state/omarchy/paperplanes/`, and you add its public half to your GitHub account.
-- A plane is **signed** with your plane key and **sealed with [age](https://age-encryption.org) to the recipient's public SSH keys** from `github.com/<name>.keys`. Only they can open it, and their computer checks the signature against the keys on *your* GitHub account, so nobody can throw a plane in your name.
+- **Signing in.** Your identity is your GitHub name, proved by a GitHub sign-in. GitHub's device sign-in asks for gist permission only; if you use the GitHub CLI, its existing sign-in is borrowed, and Paper Planes only ever uses it for gists. The token stays in `~/.local/state/omarchy/paperplanes/token`, readable only by you, and is never put on a command line or in a log. With the GitHub CLI, its sign-in is read when needed and never copied. Paper Planes never touches your repositories or SSH keys.
+- **Your card.** Each computer makes its own plane key in `~/.local/state/omarchy/paperplanes/`. Its public half goes in a public gist of yours called `paperplanes.json`, with your other computers' keys (up to eight), the Paper Planes version, and when you were last around (refreshed once a day while it runs). That one gist is the whole public footprint, and it's how friends see you have Paper Planes.
+- **Who has it.** Your computer reads the other person's public gists and accepts a card only if it's a gist they own, served from their own gist address, naming them. Whether they're online right now is a sealed, signed knock their computer answers; nothing about that is public. Name suggestions come from GitHub's user search, and pictures from github.com.
+- **Planes.** A plane is **signed** with your plane key and **sealed with [age](https://age-encryption.org) to the keys on the recipient's card**. Only their computers can open it, and theirs check the signature against the keys on *your* card, so nobody can throw a plane in your name.
 - Sealed planes travel through [ntfy.sh](https://ntfy.sh), a public relay, on a topic derived from the recipient's name. The relay sees ciphertext, a topic, and the time; never the text or who sent it.
 - While you're set up, the plugin keeps one quiet connection open to ntfy.sh to hear planes arrive. Nothing else runs in the background, and nothing runs at all until you set it up.
 - Notes are plain text, up to 1,500 characters. Nothing in a plane is ever run, and names are checked against GitHub's rules before they are used anywhere.
@@ -70,17 +80,19 @@ The person you throw to needs Paper Planes too (the quick throw tells you when t
 ## Remove
 
 ```bash
+~/.config/omarchy/plugins/io.github.itscallssh.paperplanes/planes logout
 omarchy plugin remove io.github.itscallssh.paperplanes
 rm -rf ~/.local/state/omarchy/paperplanes
 ```
 
-Then delete the "Paper Planes" key from github.com/settings/keys.
+`planes logout` takes this computer's key off your card, deletes the `paperplanes.json` gist when this was the last computer on it, and forgets the sign-in. If you've already removed the plugin, delete the `paperplanes.json` gist at gist.github.com yourself. To revoke the sign-in itself, find "Paper Planes" under github.com/settings/applications (or sign the GitHub CLI out, if that's what it used).
 
 ## Develop
 
 ```bash
 node test/flight.test.js      # the flight lands where it should, on the floor
-bash test/planes.test.sh      # sealing, signing and refusing, with local keys
+node test/ink.test.js         # the rubber stamps
+bash test/planes.test.sh      # sign-in, cards, sealing, signing and refusing, against a local stand-in for GitHub (needs python3)
 ```
 
 MIT licensed.
