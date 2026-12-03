@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+# Paper Planes: the courier behind the shell plugin.
+#
+# Who you are is your GitHub username. A plane is signed with a key that
+# lives only on this machine and that you add to your GitHub account, and it
+# is sealed with age to the public SSH keys GitHub lists for the person it is
+# for, so only they can open it and they can tell it really came from you.
+# Sealed planes travel through ntfy.sh, which sees only ciphertext under a
+# topic derived from the recipient's name.
+#
+#   planes detect              your GitHub login, if gh or git knows it
+#   planes setup               make this machine's key; prints the public key
+#   planes check USER          is this machine's key on USER's GitHub account?
+#   planes link                add this machine's key to GitHub with gh
+#   planes reach USER          can planes be sent to USER? (they have a key)
+#   planes send ME TO FILE     fold FILE ({"text","paper"} JSON) and throw it
+#   planes ack ME TO ID STATE  tell TO their plane ID has landed or been opened
+#   planes listen ME           wait for planes; prints one JSON line per plane
+#                              or receipt
+#
+# Nothing here interpolates what arrives into a command; names are checked
+# against GitHub's own rules before they are used anywhere.
+set -uo pipefail
+
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/paperplanes"
+KEY="$STATE/key"
+RELAY="${PAPERPLANES_RELAY:-https://ntfy.sh}"
+KEYS_URL="${PAPERPLANES_KEYS_URL:-https://github.com/%s.keys}"
+NS="paperplanes@v1"
+MAX_TEXT=1500
+
+mkdir -p "$STATE/keys" && chmod 700 "$STATE"
+
+die() { printf '%s\n' "$1" >&2; exit "${2:-1}"; }
+valid_user() { [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9]|-[A-Za-z0-9]){0,38}$ ]]; }
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+topic() { printf 'pp1-%s' "$(printf 'paperplanes:v1:%s' "$(lower "$1")" | sha256sum | cut -c1-40)"; }
+need() { for c in "$@"; do command -v "$c" >/dev/null 2>&1 || die "missing:$c" 4; done; }
+
+# The SSH keys GitHub publishes for a user, cached for an hour.
+github_keys() {
+  local user; user="$(lower "$1")"
+  local cache="$STATE/keys/$user" fresh="${2:-}"
+  if [[ -z "$fresh" ]]; then
+    local age_s; age_s=$(( $(date +%s) - $(stat -c %Y "$cache" 2>/dev/null || echo 0) ))
+    if (( age_s < 3600 )); then
+      local cached; cached="$(cat "$cache" 2>/dev/null)"
+      if [[ -n "$cached" ]]; then printf '%s\n' "$cached"; return 0; fi
+    fi
+  fi
+  local url; url="$(printf "$KEYS_URL" "$user")"
+  local body
+  if ! body="$(curl -fsSL --max-time 12 --max-filesize 131072 "$url" 2>/dev/null | head -c 131072)"; then
+    # GitHub unreachable: the last list we saw is better than nothing
+    [[ -s "$cache" ]] && { cat "$cache" 2>/dev/null; return 0; }
+    return 1
+  fi
+  body="$(printf '%s\n' "$body" | grep -E '^(ssh-ed25519|ssh-rsa) [A-Za-z0-9+/=]+' | head -n 20)"
+  printf '%s\n' "$body" > "$cache.$$" && mv -f "$cache.$$" "$cache"
+  printf '%s\n' "$body"
+}
+
+cmd_detect() {
+  local who=""
+  if command -v gh >/dev/null 2>&1; then who="$(gh api user --jq .login 2>/dev/null || true)"; fi
+  [[ -z "$who" ]] && who="$(git config --global github.user 2>/dev/null || true)"
+  valid_user "$who" && printf '%s\n' "$who"
+}
+
+cmd_setup() {
+  need ssh-keygen
+  if [[ ! -s "$KEY" ]]; then
+    ssh-keygen -q -t ed25519 -N "" -C "paper-planes@$(hostname 2>/dev/null || echo omarchy)" -f "$KEY" >/dev/null </dev/null || die "keygen" 1
+    chmod 600 "$KEY"
+  fi
+  cat "$KEY.pub"
+}
+
+cmd_check() {
+  valid_user "$1" || die "baduser" 2
+  [[ -s "$KEY.pub" ]] || cmd_setup >/dev/null
+  local mine; mine="$(cut -d' ' -f2 "$KEY.pub")"
+  local keys; keys="$(github_keys "$1" fresh)" || die "offline" 3
+  if [[ -z "$keys" ]]; then echo "unlinked"; return 0; fi
+  if printf '%s\n' "$keys" | cut -d' ' -f2 | grep -qxF "$mine"; then echo "linked"; else echo "unlinked"; fi
+}
+
+cmd_link() {
+  [[ -s "$KEY.pub" ]] || cmd_setup >/dev/null
+  command -v gh >/dev/null 2>&1 || die "nogh" 5
+  gh ssh-key add "$KEY.pub" --title "Paper Planes ($(hostname 2>/dev/null || echo omarchy))" >/dev/null 2>&1 || die "ghfailed" 6
+  echo "added"
+}
+
+cmd_reach() {
+  valid_user "$1" || die "baduser" 2
+  local keys; keys="$(github_keys "$1")" || die "offline" 3
+  [[ -n "$keys" ]] && echo "yes" || echo "nokeys"
+}
+
+# Folds a note into a sealed plane, printed as one line of base64.
+pack() {
+  local me="$1" to="$2" file="$3" tmp
+  tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' RETURN
+  local id; id="$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  jq -c --arg from "$me" --arg to "$to" --argjson ts "$(date +%s)" --arg id "$id" --argjson max "$MAX_TEXT" \
+    'if .kind == "ack" then
+       {v: 1, kind: "ack", id: $id, from: $from, to: $to, ts: $ts, ref: (.ref | tostring | .[0:64]), state: (.state | tostring | .[0:12])}
+     else
+       {v: 1, kind: "note", id: $id, from: $from, to: $to, ts: $ts,
+        text: ((.text // "") | tostring | .[0:$max]),
+        paper: ((.paper // "airmail") | tostring | .[0:16])}
+     end' "$file" > "$tmp/note.json" 2>/dev/null || die "badnote" 2
+  printf '%s' "$id" > "$STATE/.lastid"
+  ssh-keygen -Y sign -q -f "$KEY" -n "$NS" "$tmp/note.json" >/dev/null 2>&1 </dev/null || die "sign" 1
+  github_keys "$to" | awk '/^ssh-ed25519/{print}' > "$tmp/r"
+  github_keys "$to" | awk '/^ssh-rsa/{print}' | head -n 2 >> "$tmp/r"
+  # only keys age and ssh-keygen accept
+  : > "$tmp/recipients"
+  while IFS= read -r k; do
+    printf '%s\n' "$k" > "$tmp/one"
+    ssh-keygen -l -f "$tmp/one" >/dev/null 2>&1 && printf '%s\n' "$k" >> "$tmp/recipients"
+  done < <(head -n 6 "$tmp/r")
+  head -n 4 "$tmp/recipients" > "$tmp/r" && mv "$tmp/r" "$tmp/recipients"
+  [[ -s "$tmp/recipients" ]] || die "nokeys" 3
+  { base64 -w0 "$tmp/note.json"; printf '\n'; cat "$tmp/note.json.sig"; } | gzip -9 | age -R "$tmp/recipients" 2>/dev/null | base64 -w0 || die "seal" 1
+}
+
+# Opens a sealed plane meant for me. Prints the note as JSON, or nothing.
+unpack() {
+  local me="$1" sealed="$2" tmp
+  tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' RETURN
+  printf '%s' "$sealed" | base64 -d 2>/dev/null | head -c 65536 > "$tmp/sealed" || return 1
+  age -d -i "$KEY" "$tmp/sealed" 2>/dev/null | gunzip 2>/dev/null | head -c 65536 > "$tmp/inner" || return 1
+  head -n 1 "$tmp/inner" | base64 -d 2>/dev/null > "$tmp/note.json" || return 1
+  tail -n +2 "$tmp/inner" > "$tmp/note.sig"
+  jq -e 'type == "object"' "$tmp/note.json" >/dev/null 2>&1 || return 1
+  local from to ts id
+  from="$(jq -r '.from // ""' "$tmp/note.json")"; to="$(jq -r '.to // ""' "$tmp/note.json")"
+  ts="$(jq -r '.ts // 0' "$tmp/note.json")"; id="$(jq -r '.id // ""' "$tmp/note.json")"
+  valid_user "$from" || return 1
+  [[ "$(lower "$to")" == "$(lower "$me")" ]] || return 1
+  [[ "$id" =~ ^[0-9a-f]{8,64}$ ]] || return 1
+  [[ "$ts" =~ ^[0-9]+$ ]] || return 1
+  local now; now="$(date +%s)"
+  (( ts > now - 3*86400 && ts < now + 600 )) || return 1
+  if grep -qxF "$id" "$STATE/seen" 2>/dev/null; then return 1; fi
+  # it must be signed by a key on the sender's own GitHub account
+  github_keys "$from" fresh | awk -v who="$(lower "$from")" '/^ssh-ed25519/{print who, "namespaces=\"paperplanes@v1\"", $1, $2}' > "$tmp/allowed"
+  [[ -s "$tmp/allowed" ]] || return 1
+  ssh-keygen -Y verify -f "$tmp/allowed" -I "$(lower "$from")" -n "$NS" -s "$tmp/note.sig" < "$tmp/note.json" >/dev/null 2>&1 || return 1
+  printf '%s\n' "$id" >> "$STATE/seen"
+  tail -n 500 "$STATE/seen" > "$STATE/seen.tmp" && mv "$STATE/seen.tmp" "$STATE/seen"
+  if [[ "$(jq -r '.kind // "note"' "$tmp/note.json")" == "ack" ]]; then
+    jq -c 'select((.ref | tostring | test("^[0-9a-f]{8,64}$")) and (.state == "landed" or .state == "opened"))
+           | {event: "ack", id, from, ts, ref, state}' "$tmp/note.json"
+  else
+    jq -c '{event: "plane", id, from, ts, text: ((.text // "") | tostring | .[0:1500]), paper: ((.paper // "airmail") | tostring | .[0:16])}' "$tmp/note.json"
+  fi
+}
+
+cmd_send() {
+  need jq age ssh-keygen curl gzip base64
+  local me="$1" to="$2" file="$3"
+  valid_user "$me" || die "baduser" 2
+  valid_user "$to" || die "baduser" 2
+  [[ -s "$KEY" ]] || die "nokey" 2
+  local sealed; sealed="$(pack "$me" "$to" "$file")" || exit $?
+  [[ -n "$sealed" ]] || die "seal" 1
+  curl -fsS --max-time 20 --retry 2 --retry-delay 1 --retry-connrefused -X POST -H "Content-Type: text/plain" --data-binary "PP1:$sealed" "$RELAY/$(topic "$to")" >/dev/null 2>&1 || die "offline" 3
+  printf 'sent %s\n' "$(cat "$STATE/.lastid" 2>/dev/null)"
+}
+
+# A receipt: "your plane landed" or "your plane was opened", sealed and
+# signed like a plane, so nobody else can fake or read it.
+cmd_ack() {
+  need jq age ssh-keygen curl gzip base64
+  local me="$1" to="$2" ref="$3" state="$4"
+  valid_user "$me" || die "baduser" 2
+  valid_user "$to" || die "baduser" 2
+  [[ "$ref" =~ ^[0-9a-f]{8,64}$ ]] || die "badref" 2
+  [[ "$state" == landed || "$state" == opened ]] || die "badstate" 2
+  local tmpf; tmpf="$(mktemp)"
+  jq -nc --arg ref "$ref" --arg state "$state" '{kind: "ack", ref: $ref, state: $state}' > "$tmpf"
+  local sealed; sealed="$(pack "$me" "$to" "$tmpf")"; local rc=$?
+  rm -f "$tmpf"
+  (( rc == 0 )) && [[ -n "$sealed" ]] || die "seal" 1
+  curl -fsS --max-time 20 --retry 2 --retry-delay 1 --retry-connrefused -X POST -H "Content-Type: text/plain" --data-binary "PP1:$sealed" "$RELAY/$(topic "$to")" >/dev/null 2>&1 || die "offline" 3
+  echo "acked"
+}
+
+cmd_listen() {
+  need jq age ssh-keygen curl gzip base64
+  local me="$1"
+  valid_user "$me" || die "baduser" 2
+  [[ -s "$KEY" ]] || cmd_setup >/dev/null
+  local t; t="$(topic "$me")"
+  local wait=2
+  while :; do
+    local since; since="$(cat "$STATE/since" 2>/dev/null || true)"
+    [[ "$since" =~ ^[A-Za-z0-9]{6,32}$ ]] || since="12h"
+    echo '{"event":"listening"}'
+    while IFS= read -r line; do
+      wait=2
+      [[ ${#line} -lt 200000 ]] || continue
+      local ev; ev="$(printf '%s' "$line" | jq -r '.event // ""' 2>/dev/null)"
+      [[ "$ev" == "message" ]] || continue
+      local id msg url
+      id="$(printf '%s' "$line" | jq -r '.id // ""')"
+      [[ "$id" =~ ^[A-Za-z0-9]{6,32}$ ]] && printf '%s' "$id" > "$STATE/since"
+      msg="$(printf '%s' "$line" | jq -r '.message // ""')"
+      url="$(printf '%s' "$line" | jq -r '.attachment.url // ""')"
+      if [[ "$msg" != PP1:* && "$url" == "$RELAY/"* ]]; then
+        # long planes arrive as an attachment on the same relay
+        msg="$(curl -fsSL --max-time 15 --max-filesize 65536 "$url" 2>/dev/null | head -c 65536)"
+      fi
+      [[ "$msg" == PP1:* ]] || continue
+      local note; note="$(unpack "$me" "${msg#PP1:}")" || continue
+      [[ -n "$note" ]] && printf '%s\n' "$note"
+    done < <(curl -sN --max-time 3600 "$RELAY/$t/json?since=$since" 2>/dev/null)
+    echo '{"event":"offline"}'
+    sleep "$wait"
+    wait=$(( wait < 60 ? wait * 2 : 60 ))
+  done
+}
+
+case "${1:-}" in
+  detect) cmd_detect ;;
+  setup) cmd_setup ;;
+  check) cmd_check "${2:-}" ;;
+  link) cmd_link ;;
+  reach) cmd_reach "${2:-}" ;;
+  send) cmd_send "${2:-}" "${3:-}" "${4:-}" ;;
+  listen) cmd_listen "${2:-}" ;;
+  ack) cmd_ack "${2:-}" "${3:-}" "${4:-}" "${5:-}" ;;
+  pack) pack "${2:-}" "${3:-}" "${4:-}" ;;      # for tests
+  unpack) unpack "${2:-}" "$(cat)" ;;           # for tests
+  *) die "usage: planes detect|setup|check|link|reach|send|ack|listen" 2 ;;
+esac

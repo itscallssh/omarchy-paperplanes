@@ -1,0 +1,234 @@
+import QtQuick
+import qs.Commons
+import qs.Commons as Commons
+import "Flight.js" as Flight
+
+// A plane you clicked: it lifts off the floor, unfolds in the air, and lies
+// open in front of you with its creases still in it. Keep it and it folds
+// back and returns to its spot; throw one back and you are writing to the
+// sender; let it go and it drifts away.
+Item {
+  id: root
+
+  property var service: null
+  property var plane: null
+  property real length: 150
+  property real floorY: height - 3
+  signal replyRequested(string to)
+  signal letGo(string id)
+  signal closed()
+
+  readonly property var svc: service
+  property var shownPlane: null      // kept while it folds back after plane is cleared
+  property real t: 0                 // 0 on the floor as a dart, 1 open in front of you
+  property real away: 0              // letting go: 0 here, 1 gone
+  property bool closing: false
+  property string pending: ""        // what to do once it has folded: keep | reply
+
+  readonly property string paperName: shownPlane ? shownPlane.paper : "airmail"
+  readonly property color ink: Flight.inkFor(paperName)
+
+  readonly property real sheetH: Math.round(Math.min(640, height * 0.64))
+  readonly property real sheetW: Math.round(sheetH * 0.714)
+  readonly property real sheetX: Math.round((width - sheetW) / 2)
+  readonly property real sheetY: Math.round((height - sheetH) / 2 - height * 0.02)
+
+  onPlaneChanged: {
+    if (plane) {
+      shownPlane = plane
+      closing = false
+      away = 0
+      t = 0
+      openUp.restart()
+      Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+    }
+  }
+
+  SequentialAnimation {
+    id: openUp
+    NumberAnimation { target: root; property: "t"; from: 0; to: 1; duration: Style.duration(950); easing.type: Easing.InOutCubic }
+  }
+  SequentialAnimation {
+    id: foldBack
+    NumberAnimation { target: root; property: "t"; to: 0; duration: Style.duration(720); easing.type: Easing.InOutCubic }
+    ScriptAction { script: root.finish() }
+  }
+  SequentialAnimation {
+    id: drift
+    NumberAnimation { target: root; property: "away"; from: 0; to: 1; duration: Style.duration(650); easing.type: Easing.OutCubic }
+    ScriptAction { script: { var id = root.shownPlane.id; root.closing = false; root.shownPlane = null; root.letGo(id) } }
+  }
+
+  function keep() { if (closing || !shownPlane) return; closing = true; pending = "keep"; foldBack.restart() }
+  function reply() { if (closing || !shownPlane) return; closing = true; pending = "reply"; foldBack.restart() }
+  function release() { if (closing || !shownPlane) return; closing = true; drift.restart() }
+  function finish() {
+    var to = shownPlane ? shownPlane.from : ""
+    var what = pending
+    closing = false
+    shownPlane = null
+    pending = ""
+    if (what === "reply") replyRequested(to)
+    else closed()
+  }
+
+  onTChanged: canvas.requestPaint()
+  onAwayChanged: canvas.requestPaint()
+
+  Rectangle {
+    anchors.fill: parent
+    color: "black"
+    opacity: 0.3 * Flight.smooth(root.t) * (1 - root.away)
+    MouseArea { anchors.fill: parent; enabled: root.t > 0.9; onClicked: root.keep() }
+  }
+
+  Canvas {
+    id: canvas
+    anchors.fill: parent
+    renderStrategy: Canvas.Cooperative
+    onPaint: {
+      var ctx = getContext("2d")
+      ctx.clearRect(0, 0, width, height)
+      var p = root.shownPlane
+      if (!p) return
+      var e = Flight.smooth(root.t)
+      var flatL = root.sheetH / 1.008
+      var startX = p.x, startY = root.floorY - root.length * 0.11
+      var endX = root.sheetX + root.sheetW / 2, endY = root.sheetY + root.sheetH / 2
+      // it rises off the floor before it opens, in a little arc
+      var lift = Math.sin(Math.PI * Math.min(1, root.t * 1.1)) * root.height * 0.08
+      var cx = startX + (endX - startX) * e
+      var cy = startY + (endY - startY) * e - lift
+      if (root.t < 0.985) {
+        var unfold = Flight.smooth((root.t - 0.12) / 0.88)
+        var L = root.length + (flatL - root.length) * e
+        var pose = { dir: p.pose.dir, pitch: p.pose.pitch, yaw: p.pose.yaw * (1 - e), roll: p.pose.roll * (1 - e), depth: 1 }
+        if (root.t < 0.2) Flight.paintShadow(ctx, cx, root.floorY, root.length, root.floorY - cy, 1 - root.t * 5)
+        Flight.paintPlane(ctx, cx, cy, L, pose, p.paper, 1 - unfold)
+      }
+      if (root.t > 0.9) {
+        ctx.save()
+        ctx.globalAlpha = Math.min(1, (root.t - 0.9) / 0.085) * (1 - root.away)
+        var dy = root.away * root.height * 0.25
+        ctx.translate(root.sheetX + root.sheetW / 2, root.sheetY + root.sheetH / 2 + dy)
+        ctx.rotate(root.away * 0.25)
+        Flight.paintSheet(ctx, -root.sheetW / 2, -root.sheetH / 2, root.sheetW, root.sheetH, p.paper, p.id, 1, { date: Flight.postmarkDate(p.ts * 1000), line: ("@" + p.from).toUpperCase() })
+        ctx.restore()
+      }
+    }
+  }
+
+  function ago(ts) {
+    if (!svc) return ""
+    var mins = Math.max(0, Math.round((Date.now() / 1000 - ts) / 60))
+    if (mins < 1) return svc.strings.t("note.justNow")
+    if (mins < 60) return svc.strings.tn("note.minutes", mins).arg(Commons.I18n.formatNumber(mins))
+    var hours = Math.round(mins / 60)
+    if (hours < 48) return svc.strings.tn("note.hours", hours).arg(Commons.I18n.formatNumber(hours))
+    return new Date(ts * 1000).toLocaleDateString(Qt.locale(Commons.I18n.formatLocale), Locale.ShortFormat)
+  }
+
+  Item {
+    id: content
+    x: root.sheetX + root.sheetW * 0.09
+    y: root.sheetY + root.sheetH * 0.07 + root.away * root.height * 0.25
+    width: root.sheetW * 0.82
+    height: root.sheetH * 0.86
+    opacity: Math.max(0, (root.t - 0.93) / 0.07) * (1 - root.away * 2)
+    visible: opacity > 0.01 && !!root.shownPlane
+
+    Text {
+      id: fromLine
+      width: parent.width * 0.7       // the stamp sits top right
+      textFormat: Text.PlainText
+      elide: Text.ElideRight
+      text: root.shownPlane ? "@" + root.shownPlane.from : ""
+      color: root.ink
+      font.family: Style.font.family
+      font.pixelSize: Style.font.subtitle + 6
+      font.bold: true
+    }
+    Text {
+      id: whenLine
+      anchors.top: fromLine.bottom
+      anchors.topMargin: 2
+      textFormat: Text.PlainText
+      text: root.shownPlane ? root.ago(root.shownPlane.ts) : ""
+      color: Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.5)
+      font.family: Style.font.family
+      font.pixelSize: Style.font.caption + 1
+    }
+
+    Flickable {
+      id: flick
+      anchors.top: whenLine.bottom
+      anchors.topMargin: 18
+      anchors.bottom: buttons.top
+      anchors.bottomMargin: 14
+      width: parent.width
+      contentHeight: bodyText.paintedHeight
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
+      TextEdit {
+        id: bodyText
+        width: flick.width
+        readOnly: true
+        selectByMouse: true
+        textFormat: TextEdit.PlainText
+        wrapMode: TextEdit.Wrap
+        text: root.shownPlane ? root.shownPlane.text : ""
+        color: root.ink
+        selectionColor: Qt.rgba(0.2, 0.4, 0.8, 0.35)
+        font.family: Style.font.family
+        font.pixelSize: Style.font.body + 5
+      }
+    }
+
+    Flow {
+      id: buttons
+      anchors.bottom: parent.bottom
+      width: parent.width
+      spacing: 8
+      layoutDirection: Qt.RightToLeft
+      Repeater {
+        model: [["reply", "note.reply"], ["keep", "note.keep"], ["release", "note.letGo"]]
+        Rectangle {
+          required property var modelData
+          required property int index
+          readonly property bool primary: index === 0
+          height: lbl.implicitHeight + 12
+          width: lbl.implicitWidth + 22
+          radius: height / 2
+          color: primary ? root.ink : Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.08)
+          Text {
+            id: lbl
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: root.svc ? root.svc.strings.t(parent.modelData[1]) : ""
+            color: parent.primary ? Flight.paperColor(root.paperName) : root.ink
+            font.family: Style.font.family
+            font.pixelSize: Style.font.body
+            font.bold: parent.primary
+          }
+          MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: {
+              var a = parent.modelData[0]
+              if (a === "reply") root.reply()
+              else if (a === "keep") root.keep()
+              else root.release()
+            }
+          }
+        }
+      }
+    }
+  }
+
+  Item {
+    id: keyCatcher
+    focus: true
+    Keys.onEscapePressed: root.keep()
+    Keys.onReturnPressed: root.reply()
+  }
+}

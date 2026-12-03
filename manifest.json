@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.itscallssh.paperplanes",
+  "name": "Paper Planes",
+  "version": "1.1.0",
+  "author": "itscallssh",
+  "license": "MIT",
+  "description": "Write a note on airmail paper, fold it into a paper plane, and throw it at anyone's GitHub name. It glides across their screen, touches down at the foot of their desktop in a puff of dust, skids to a stop and waits there until they open it. You get a notification when it lands and when it's opened. Planes are sealed to the recipient's GitHub SSH keys and signed by yours.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Paper Planes",
+    "description": "Click to write a plane; right-click to open the newest one that landed for you.",
+    "category": "Desktop",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "githubUser": "",
+      "monitor": ""
+    },
+    "schema": [
+      {
+        "key": "githubUser",
+        "type": "string",
+        "label": "GitHub name",
+        "defaultValue": "",
+        "description": "Optional. Who you are. Usually found on its own from the GitHub CLI, or asked the first time you write a plane."
+      },
+      {
+        "key": "monitor",
+        "type": "string",
+        "label": "Monitor",
+        "defaultValue": "",
+        "description": "Optional. Where planes land, by the monitor's name (as hyprctl monitors shows it). Empty means the first monitor."
+      }
+    ]
+  }
+}

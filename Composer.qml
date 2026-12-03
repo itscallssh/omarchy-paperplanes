@@ -1,0 +1,448 @@
+import QtQuick
+import qs.Commons
+import qs.Commons as Commons
+import "Flight.js" as Flight
+
+// A sheet of paper in the middle of the screen. Write to someone by their
+// GitHub name, pick the paper, and throw: the writing settles, the sheet
+// folds itself into a dart, hangs a moment while it is sealed and sent, and
+// goes. If it cannot be sent it unfolds again and says why.
+Item {
+  id: root
+
+  property var service: null
+  property bool active: false
+  signal thrown(real x, real y, string paperName, string seed)
+  signal dismissed()
+
+  readonly property var svc: service
+  readonly property bool ready: !!svc && svc.linkState === "linked"
+  property string paperName: svc ? svc.paper : "airmail"
+  readonly property color ink: Flight.inkFor(paperName)
+  readonly property color inkSoft: Qt.rgba(ink.r, ink.g, ink.b, 0.55)
+
+  readonly property real sheetH: Math.round(Math.min(640, height * 0.64))
+  readonly property real sheetW: Math.round(sheetH * 0.714)
+  readonly property real sheetX: Math.round((width - sheetW) / 2)
+  readonly property real sheetY: Math.round((height - sheetH) / 2 - height * 0.02)
+
+  // 0: a flat sheet, 1: a folded dart
+  property real fold: 0
+  property real hover: 0
+  property bool folding: false
+  property string throwSeed: ""
+  property real shown: 0
+
+  onActiveChanged: {
+    if (active) {
+      fold = 0; folding = false; shown = 0; showIn.restart()
+      toField.text = svc && svc.composerTo ? svc.composerTo : ""
+      Qt.callLater(function() { (toField.text ? body : toField).forceActiveFocus() })
+    }
+  }
+  NumberAnimation { id: showIn; target: root; property: "shown"; from: 0; to: 1; duration: Style.duration(220); easing.type: Easing.OutCubic }
+
+  function doThrow() {
+    if (!ready || folding) return
+    var to = toField.text.trim().replace(/^@/, "")
+    if (!svc.send(to, body.text, paperName)) return
+    throwSeed = to + ":" + Date.now()
+    folding = true
+    foldUp.restart()
+  }
+
+  SequentialAnimation {
+    id: foldUp
+    NumberAnimation { target: root; property: "fold"; from: 0; to: 1; duration: Style.duration(1050); easing.type: Easing.InOutCubic }
+    ScriptAction { script: root.afterFold() }
+  }
+  SequentialAnimation {
+    id: unfold
+    NumberAnimation { target: root; property: "fold"; to: 0; duration: Style.duration(700); easing.type: Easing.OutCubic }
+    ScriptAction { script: { root.folding = false; body.forceActiveFocus() } }
+  }
+  function afterFold() {
+    if (!svc) return
+    if (svc.sendState === "sent") launch()
+    else if (svc.sendState === "error") unfold.restart()
+    // still sending: it hangs in the air until the courier answers
+  }
+  Connections {
+    target: root.svc
+    function onSendStateChanged() {
+      if (!root.folding || foldUp.running) return
+      if (root.svc.sendState === "sent") root.launch()
+      else if (root.svc.sendState === "error") unfold.restart()
+    }
+  }
+  function launch() {
+    body.text = ""
+    root.thrown(width / 2, root.planeY(), paperName, throwSeed)
+  }
+
+  // where the folded dart hangs
+  readonly property real planeL: svc ? svc.planeLength * 1.15 : 130
+  function planeY() { return sheetY + sheetH * 0.5 + Math.sin(hover) * 4 }
+  readonly property int throwDir: 1
+  FrameAnimation {
+    running: root.folding && root.visible
+    onTriggered: { root.hover += frameTime * 3; plane.requestPaint() }
+  }
+  onFoldChanged: plane.requestPaint()
+
+  // the room dims a little behind the paper
+  Rectangle {
+    anchors.fill: parent
+    color: "black"
+    opacity: 0.32 * root.shown * (1 - root.fold * 0.8)
+    MouseArea { anchors.fill: parent; onClicked: if (!root.folding) root.dismissed() }
+  }
+
+  Canvas {
+    id: sheet
+    anchors.fill: parent
+    visible: root.fold < 0.02
+    opacity: root.shown
+    scale: 0.97 + 0.03 * root.shown
+    renderStrategy: Canvas.Cooperative
+    onPaint: {
+      var ctx = getContext("2d")
+      ctx.clearRect(0, 0, width, height)
+      Flight.paintSheet(ctx, root.sheetX, root.sheetY, root.sheetW, root.sheetH, root.paperName, "compose", 0, { date: Flight.postmarkDate(Date.now()), line: "PAPER PLANES" })
+    }
+    Connections {
+      target: root
+      function onPaperNameChanged() { sheet.requestPaint() }
+      function onSheetHChanged() { sheet.requestPaint() }
+      function onWidthChanged() { sheet.requestPaint() }
+    }
+  }
+
+  // the sheet as it folds; the same model the flying plane is drawn from
+  Canvas {
+    id: plane
+    anchors.fill: parent
+    visible: root.fold >= 0.02
+    renderStrategy: Canvas.Cooperative
+    onPaint: {
+      var ctx = getContext("2d")
+      ctx.clearRect(0, 0, width, height)
+      var flatL = root.sheetH / 1.008
+      var L = flatL + (root.planeL - flatL) * Flight.smooth(root.fold)
+      var cy = (root.sheetY + root.sheetH / 2) + (root.planeY() - (root.sheetY + root.sheetH / 2)) * root.fold
+      var pose = { dir: 1, pitch: 0.08 + 0.04 * Math.sin(root.hover), yaw: 0.05 * Math.sin(root.hover * 0.7), roll: 0.06 * Math.sin(root.hover * 1.3), depth: 1 }
+      Flight.paintPlane(ctx, root.width / 2, cy, L, pose, root.paperName, root.fold)
+    }
+  }
+
+  // ---------------------------------------------------------------- on the paper
+
+  Item {
+    id: page
+    x: root.sheetX + root.sheetW * 0.09
+    y: root.sheetY + root.sheetH * 0.07
+    width: root.sheetW * 0.82
+    height: root.sheetH * 0.86
+    opacity: root.shown * Math.max(0, 1 - root.fold * 6)
+    visible: opacity > 0.01
+    scale: sheet.scale
+
+    // ---- writing
+    Item {
+      anchors.fill: parent
+      visible: root.ready
+
+      Row {
+        id: toRow
+        width: parent.width * 0.74      // the stamp sits top right
+        spacing: 6
+        Text {
+          textFormat: Text.PlainText
+          text: root.svc ? root.svc.strings.t("compose.to") : "To"
+          color: root.inkSoft
+          font.family: Style.font.family
+          font.pixelSize: Style.font.body + 2
+          anchors.baseline: toField.baseline
+        }
+        Text {
+          textFormat: Text.PlainText
+          text: "@"
+          color: root.ink
+          font.family: Style.font.family
+          font.pixelSize: Style.font.body + 6
+          anchors.baseline: toField.baseline
+        }
+        TextInput {
+          id: toField
+          width: toRow.width - x
+          color: root.ink
+          selectionColor: Qt.rgba(0.2, 0.4, 0.8, 0.35)
+          font.family: Style.font.family
+          font.pixelSize: Style.font.body + 6
+          font.bold: true
+          maximumLength: 39
+          validator: RegularExpressionValidator { regularExpression: /[A-Za-z0-9-]{0,39}/ }
+          KeyNavigation.tab: body
+          Keys.onReturnPressed: body.forceActiveFocus()
+          Keys.onEscapePressed: root.dismissed()
+          Text {
+            visible: !toField.text
+            textFormat: Text.PlainText
+            text: root.svc ? root.svc.strings.t("compose.toHint") : ""
+            color: Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.3)
+            font: toField.font
+          }
+        }
+      }
+      Rectangle { id: rule; y: toRow.height + 6; width: toRow.width; height: 1; color: Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.18) }
+
+      Flow {
+        id: chips
+        y: rule.y + 10
+        width: parent.width
+        spacing: 6
+        visible: root.svc && root.svc.friends.length > 0
+        Repeater {
+          model: root.svc ? root.svc.friends.slice(0, 5) : []
+          Rectangle {
+            required property var modelData
+            radius: height / 2
+            height: chipText.implicitHeight + 6
+            width: chipText.implicitWidth + 14
+            color: Qt.rgba(root.ink.r, root.ink.g, root.ink.b, toField.text.toLowerCase() === String(modelData).toLowerCase() ? 0.16 : 0.07)
+            Text { id: chipText; anchors.centerIn: parent; textFormat: Text.PlainText; text: "@" + parent.modelData; color: root.ink; font.family: Style.font.family; font.pixelSize: Style.font.caption }
+            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { toField.text = parent.modelData; body.forceActiveFocus() } }
+          }
+        }
+      }
+
+      Flickable {
+        id: bodyFlick
+        y: (chips.visible ? chips.y + chips.height : rule.y) + 16
+        width: parent.width
+        height: footer.y - y - 10
+        contentHeight: body.paintedHeight + 8
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        TextEdit {
+          id: body
+          width: bodyFlick.width
+          textFormat: TextEdit.PlainText
+          wrapMode: TextEdit.Wrap
+          color: root.ink
+          selectionColor: Qt.rgba(0.2, 0.4, 0.8, 0.35)
+          font.family: Style.font.family
+          font.pixelSize: Style.font.body + 5
+          onTextChanged: if (text.length > 1500) text = text.slice(0, 1500)
+          onCursorRectangleChanged: {
+            if (cursorRectangle.y < bodyFlick.contentY) bodyFlick.contentY = cursorRectangle.y
+            else if (cursorRectangle.y + cursorRectangle.height > bodyFlick.contentY + bodyFlick.height) bodyFlick.contentY = cursorRectangle.y + cursorRectangle.height - bodyFlick.height
+          }
+          Keys.onPressed: function(event) {
+            if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && (event.modifiers & Qt.ControlModifier)) { root.doThrow(); event.accepted = true }
+            else if (event.key === Qt.Key_Escape) { root.dismissed(); event.accepted = true }
+          }
+          Text {
+            visible: !body.text
+            textFormat: Text.PlainText
+            text: root.svc ? root.svc.strings.t("compose.bodyHint") : ""
+            color: Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.3)
+            font: body.font
+            width: body.width
+            wrapMode: Text.Wrap
+          }
+        }
+      }
+
+      Column {
+        id: footer
+        anchors.bottom: parent.bottom
+        width: parent.width
+        spacing: 10
+
+        Text {
+          width: parent.width
+          visible: root.svc && root.svc.sendState === "error"
+          textFormat: Text.PlainText
+          wrapMode: Text.Wrap
+          text: root.svc ? root.svc.strings.t("error." + root.svc.sendError.replace(/:.*/, "")).split("%tool").join(root.svc.sendError.replace(/^[a-z]+:?/, "")).split("%name").join(toField.text) : ""
+          color: "#b3261e"
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption + 1
+        }
+
+        Row {
+          spacing: 6
+          Repeater {
+            model: ["airmail", "cream", "sky", "rose", "mint", "kraft", "night"]
+            Rectangle {
+              required property var modelData
+              width: 18; height: 18; radius: 9
+              color: Flight.paperColor(modelData)
+              // airmail shows its border
+              Rectangle { visible: parent.modelData === "airmail"; anchors.fill: parent; anchors.margins: 3; radius: width / 2; color: "transparent"; border.width: 2; border.color: "#c62c2c"
+                Rectangle { anchors.fill: parent; anchors.margins: 2; radius: width / 2; color: "transparent"; border.width: 1.5; border.color: "#2446a0" } }
+              border.width: root.paperName === modelData ? 2 : 1
+              border.color: root.paperName === modelData ? root.ink : Qt.rgba(0, 0, 0, 0.2)
+              scale: root.paperName === modelData ? 1.12 : 1
+              Behavior on scale { NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
+              MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.paperName = parent.modelData }
+            }
+          }
+        }
+
+        Item {
+          width: parent.width
+          height: throwButton.height
+          Text {
+            anchors.left: parent.left
+            anchors.right: throwButton.left
+            anchors.rightMargin: 8
+            anchors.verticalCenter: parent.verticalCenter
+            elide: Text.ElideRight
+            textFormat: Text.PlainText
+            text: Commons.I18n.formatNumber(body.text.length) + "/" + Commons.I18n.formatNumber(1500) + "  ·  " + (root.svc ? root.svc.strings.t("compose.keys") : "")
+            color: Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.38)
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+          }
+          Rectangle {
+            id: throwButton
+            anchors.right: parent.right
+            readonly property bool can: toField.text.length > 0 && body.text.trim().length > 0
+            height: throwLabel.implicitHeight + 14
+            width: throwLabel.implicitWidth + 26
+            radius: height / 2
+            color: can ? root.ink : Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.25)
+            Text {
+              id: throwLabel
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: root.svc ? root.svc.strings.t("compose.throw") : "Fold & throw"
+              color: Flight.paperColor(root.paperName)
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+              font.bold: true
+            }
+            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; enabled: throwButton.can; onClicked: root.doThrow() }
+          }
+        }
+      }
+    }
+
+    // ---- first time: who are you on GitHub
+    Column {
+      anchors.fill: parent
+      visible: !root.ready
+      spacing: 14
+
+      Text {
+        width: parent.width * 0.74
+        textFormat: Text.PlainText
+        text: root.svc ? root.svc.strings.t("setup.title") : ""
+        color: root.ink
+        font.family: Style.font.family
+        font.pixelSize: Style.font.subtitle + 8
+        font.bold: true
+      }
+      Text {
+        width: parent.width * 0.74
+        wrapMode: Text.Wrap
+        textFormat: Text.PlainText
+        text: root.svc ? root.svc.strings.t("setup.intro") : ""
+        color: root.inkSoft
+        font.family: Style.font.family
+        font.pixelSize: Style.font.body + 1
+        lineHeight: 1.2
+      }
+      Row {
+        width: parent.width
+        spacing: 6
+        Text { textFormat: Text.PlainText; text: "@"; color: root.ink; font.family: Style.font.family; font.pixelSize: Style.font.body + 6; anchors.baseline: userField.baseline }
+        TextInput {
+          id: userField
+          width: parent.width - 120
+          text: root.svc ? root.svc.user : ""
+          color: root.ink
+          font.family: Style.font.family
+          font.pixelSize: Style.font.body + 6
+          font.bold: true
+          maximumLength: 39
+          validator: RegularExpressionValidator { regularExpression: /[A-Za-z0-9-]{0,39}/ }
+          Keys.onReturnPressed: root.svc.setUser(text)
+          Keys.onEscapePressed: root.dismissed()
+          Text { visible: !userField.text; textFormat: Text.PlainText; text: root.svc ? root.svc.strings.t("setup.userHint") : ""; color: Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.3); font: userField.font }
+        }
+      }
+      Rectangle { width: parent.width; height: 1; color: Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.18) }
+
+      Text {
+        width: parent.width
+        wrapMode: Text.Wrap
+        textFormat: Text.PlainText
+        visible: text !== ""
+        color: root.svc && (root.svc.linkState === "offline" || root.svc.linkState === "missing" || root.svc.linkError) ? "#b3261e" : root.inkSoft
+        font.family: Style.font.family
+        font.pixelSize: Style.font.body
+        lineHeight: 1.2
+        text: {
+          if (!root.svc) return ""
+          var st = root.svc.linkState
+          if (root.svc.linkError) return root.svc.strings.t("setup.linkFailed")
+          if (st === "checking") return root.svc.strings.t("setup.checking")
+          if (st === "unlinked") return root.svc.strings.t("setup.unlinked")
+          if (st === "offline") return root.svc.strings.t("setup.offline")
+          if (st === "missing") return root.svc.strings.t("setup.missing").split("%tool").join(root.svc.missingTool)
+          return ""
+        }
+      }
+
+      Flow {
+        width: parent.width
+        spacing: 8
+        Repeater {
+          model: {
+            if (!root.svc) return []
+            var st = root.svc.linkState
+            if (st === "unlinked") return [["link", "setup.addWithGh"], ["copy", "setup.copyKey"], ["open", "setup.openGitHub"], ["check", "setup.recheck"]]
+            if (st === "offline" || st === "missing") return [["check", "setup.retry"]]
+            if (st === "checking") return []
+            return [["user", "setup.continue"]]
+          }
+          Rectangle {
+            required property var modelData
+            required property int index
+            height: bl.implicitHeight + 12
+            width: bl.implicitWidth + 22
+            radius: height / 2
+            color: index === 0 ? root.ink : Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.08)
+            Text {
+              id: bl
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: root.svc ? root.svc.strings.t(parent.modelData[1]) : ""
+              color: parent.index === 0 ? Flight.paperColor(root.paperName) : root.ink
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+              font.bold: parent.index === 0
+            }
+            MouseArea {
+              anchors.fill: parent
+              cursorShape: Qt.PointingHandCursor
+              onClicked: {
+                var a = parent.modelData[0]
+                if (a === "user") root.svc.setUser(userField.text)
+                else if (a === "link") root.svc.link()
+                else if (a === "copy") root.svc.copyKey()
+                else if (a === "open") { root.svc.copyKey(); root.svc.openGitHubKeys() }
+                else if (a === "check") { root.svc.linkError = ""; root.svc.check() }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  Keys.onEscapePressed: if (!folding) dismissed()
+}

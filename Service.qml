@@ -1,0 +1,584 @@
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import Quickshell.Wayland
+import qs.Commons
+import qs.Commons as Commons
+import "Flight.js" as Flight
+
+// Paper Planes. Write a note, fold it, throw it at someone's GitHub name, and
+// it glides onto their desktop and lands at the foot of the screen, where it
+// waits until they open it.
+//
+// This service keeps who you are, listens for planes meant for you, and owns
+// the windows: one for planes in the air, one small one for each plane
+// resting on the floor, one for the sheet you write on, and one for a note
+// you have opened. All of them sit on the layer above your windows; only
+// the paper itself takes the pointer.
+Item {
+  id: root
+
+  property var shell: null
+  property var manifest: null
+  property var settings: ({})
+
+  function configure(nextSettings) { settings = nextSettings || ({}) }
+  function setting(name, fallback) {
+    var v = settings ? settings[name] : undefined
+    return v === undefined || v === null || v === "" ? fallback : v
+  }
+
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+  property alias strings: strings
+
+  readonly property string helper: Qt.resolvedUrl("planes").toString().replace(/^file:\/\//, "")
+  readonly property string stateDir: (Quickshell.env("XDG_STATE_HOME") || ((Quickshell.env("HOME") || "") + "/.local/state")) + "/omarchy/paperplanes"
+  readonly property string monitorName: String(setting("monitor", ""))
+  readonly property bool sessionLocked: shell ? !!shell.sessionLocked : false
+  readonly property bool reduceMotion: Style.duration(1000) === 0
+
+  // ---------------------------------------------------------------- who you are
+
+  property string user: ""
+  property var friends: []          // the names you have thrown to, newest first
+  property string paper: "airmail"
+  property string pubKey: ""
+  // unknown | checking | linked | unlinked | offline | missing
+  property string linkState: "unknown"
+  property string missingTool: ""
+  property bool linking: false
+  property string linkError: ""
+  property bool configLoaded: false
+
+  function validName(n) { return /^[A-Za-z0-9]([A-Za-z0-9]|-[A-Za-z0-9]){0,38}$/.test(String(n || "")) }
+
+  function setUser(name) {
+    name = String(name || "").trim().replace(/^@/, "")
+    if (!validName(name)) return false
+    user = name
+    linkState = "unknown"
+    saveConfig()
+    check()
+    return true
+  }
+  function check() {
+    if (!validName(user) || checkProc.running) return
+    linkState = "checking"
+    checkProc.command = ["bash", helper, "check", user]
+    checkProc.running = true
+  }
+  function link() {
+    if (linkProc.running) return
+    linking = true
+    linkError = ""
+    linkProc.running = true
+  }
+  function copyKey() {
+    if (!pubKey) return
+    copyProc.command = ["wl-copy", "--", pubKey]
+    copyProc.running = true
+  }
+  function openGitHubKeys() { Qt.openUrlExternally("https://github.com/settings/ssh/new") }
+
+  function rememberFriend(name) {
+    var next = [name]
+    for (var i = 0; i < friends.length && next.length < 12; i++)
+      if (String(friends[i]).toLowerCase() !== name.toLowerCase()) next.push(friends[i])
+    friends = next
+    saveConfig()
+  }
+
+  FileView {
+    id: configFile
+    path: root.stateDir + "/config.json"
+    atomicWrites: true
+    blockWrites: true
+    printErrors: false
+    onLoaded: {
+      var o = null
+      try { o = JSON.parse(text()) } catch (e) { o = null }
+      if (o && typeof o === "object") {
+        if (root.validName(o.user)) root.user = o.user
+        if (Array.isArray(o.friends)) root.friends = o.friends.filter(root.validName).slice(0, 12)
+        if (typeof o.paper === "string" && Flight.PAPERS[o.paper]) root.paper = o.paper
+      }
+      root.configLoaded = true
+      root.boot()
+    }
+    onLoadFailed: { root.configLoaded = true; root.boot() }
+  }
+  function saveConfig() {
+    configFile.setText(JSON.stringify({ user: user, friends: friends, paper: paper }, null, 2) + "\n")
+  }
+
+  function boot() {
+    var fromSettings = String(setting("githubUser", ""))
+    if (!user && validName(fromSettings)) user = fromSettings
+    setupProc.running = true
+    if (!user) detectProc.running = true
+  }
+
+  Process {
+    id: setupProc
+    command: ["bash", root.helper, "setup"]
+    stdout: StdioCollector { id: setupOut }
+    onExited: function(code) {
+      if (code === 4) { root.linkState = "missing"; root.missingTool = "ssh-keygen"; return }
+      root.pubKey = String(setupOut.text || "").trim().split("\n")[0]
+      if (root.user) root.check()
+    }
+  }
+  Process {
+    id: detectProc
+    command: ["bash", root.helper, "detect"]
+    stdout: StdioCollector { id: detectOut }
+    onExited: function(code) {
+      var who = String(detectOut.text || "").trim()
+      if (!root.user && root.validName(who)) root.setUser(who)
+    }
+  }
+  Process {
+    id: checkProc
+    stdout: StdioCollector { id: checkOut }
+    stderr: StdioCollector { id: checkErr }
+    onExited: function(code) {
+      var out = String(checkOut.text || "").trim()
+      if (code === 0 && (out === "linked" || out === "unlinked")) root.linkState = out
+      else if (code === 4) { root.linkState = "missing"; root.missingTool = String(checkErr.text || "").trim().replace("missing:", "") }
+      else root.linkState = "offline"
+    }
+  }
+  Process {
+    id: linkProc
+    command: ["bash", root.helper, "link"]
+    stderr: StdioCollector { id: linkErr }
+    onExited: function(code) {
+      root.linking = false
+      if (code === 0) { root.linkError = ""; recheck.restart() }
+      else root.linkError = String(linkErr.text || "").trim() || "ghfailed"
+    }
+  }
+  // GitHub takes a moment to list a new key
+  Timer { id: recheck; interval: 2500; onTriggered: root.check() }
+  Process { id: copyProc }
+
+  // ---------------------------------------------------------------- the desktop
+
+  readonly property var targetScreen: {
+    var all = Quickshell.screens
+    if (!all || !all.length) return null
+    for (var i = 0; i < all.length; i++) if (monitorName !== "" && all[i].name === monitorName) return all[i]
+    return all[0]
+  }
+  readonly property int screenW: targetScreen ? targetScreen.width : 1920
+  readonly property int screenH: targetScreen ? targetScreen.height : 1080
+  readonly property real floorY: screenH - 3
+  readonly property real planeScale: Math.max(0.6, Math.min(2.2, screenH / 1080))
+  readonly property real planeLength: 150 * planeScale
+
+  // Planes on the floor, oldest first: {id, from, ts, text, paper, x, pose, opened}
+  property var resting: []
+  property var arrivals: []
+  property var flying: null          // {plane, plan}
+  property int maxResting: 8
+
+  FileView {
+    id: inboxFile
+    path: root.stateDir + "/inbox.json"
+    atomicWrites: true
+    blockWrites: true
+    printErrors: false
+    onLoaded: {
+      var o = null
+      try { o = JSON.parse(text()) } catch (e) { o = null }
+      if (o && Array.isArray(o.resting)) root.resting = o.resting.map(root.sanePlane).filter(function(p) { return !!p }).slice(-root.maxResting)
+    }
+  }
+  function saveInbox() {
+    inboxFile.setText(JSON.stringify({ resting: resting.map(function(p) {
+      return { id: p.id, from: p.from, ts: p.ts, text: p.text, paper: p.paper, x: p.x, pose: p.pose, opened: !!p.opened }
+    }) }) + "\n")
+  }
+  function sanePlane(p) {
+    if (!p || typeof p !== "object" || !validName(p.from) || !/^[0-9a-f]{8,64}$/.test(String(p.id))) return null
+    var pose = p.pose && typeof p.pose === "object" ? p.pose : null
+    function num(v, a, b, d) { v = Number(v); return isFinite(v) ? Math.max(a, Math.min(b, v)) : d }
+    return {
+      id: String(p.id), from: String(p.from), ts: num(p.ts, 0, 4e9, 0),
+      text: String(p.text || "").slice(0, 1500),
+      paper: Flight.PAPERS[p.paper] ? p.paper : "airmail",
+      x: num(p.x, 0, 100000, 400),
+      pose: pose ? { pitch: num(pose.pitch, -1, 1, -0.05), yaw: num(pose.yaw, -2, 2, 0), roll: num(pose.roll, -1, 1, 0.2), dir: pose.dir < 0 ? -1 : 1, depth: 1 } : { pitch: -0.05, yaw: 0.3, roll: 0.2, dir: 1, depth: 1 },
+      opened: p.opened === true
+    }
+  }
+
+  // Somewhere along the floor with room for it.
+  function pickSpot(seed) {
+    var r = Flight.rng(seed)
+    var gap = planeLength * 1.45
+    var best = screenW * 0.5, bestRoom = -1
+    for (var i = 0; i < 24; i++) {
+      var x = screenW * (0.14 + 0.72 * r())
+      var room = 1e9
+      for (var k = 0; k < resting.length; k++) room = Math.min(room, Math.abs(resting[k].x - x))
+      if (room >= gap) return x
+      if (room > bestRoom) { bestRoom = room; best = x }
+    }
+    return best
+  }
+
+  function arrive(note) {
+    var p = sanePlane(note)
+    if (!p) return
+    for (var i = 0; i < resting.length; i++) if (resting[i].id === p.id) return
+    arrivals = arrivals.concat([p])
+    Qt.callLater(launchNext)
+  }
+  function launchNext() {
+    if (flying || !arrivals.length || sessionLocked || !targetScreen) return
+    var p = arrivals[0]
+    arrivals = arrivals.slice(1)
+    p.x = pickSpot(p.id)
+    var plan = Flight.plan({ width: screenW, height: screenH, groundY: floorY, landAt: p.x, seed: p.id, size: 150 })
+    p.x = plan.rest.x
+    p.pose = { pitch: plan.rest.pitch, yaw: plan.rest.yaw, roll: plan.rest.roll, dir: plan.rest.dir, depth: 1 }
+    notify(strings.t("notify.incoming.title").split("%1").join(p.from), excerpt(p.text))
+    if (reduceMotion) { land(p); return }
+    flying = { plane: p, plan: plan }
+  }
+  function land(p) {
+    acknowledge(p.from, p.id, "landed")
+    var next = resting.concat([p])
+    while (next.length > maxResting) next.shift()
+    resting = next
+    flying = null
+    saveInbox()
+    if (arrivals.length) gapTimer.restart()
+  }
+  Timer { id: gapTimer; interval: 1400; onTriggered: root.launchNext() }
+  onSessionLockedChanged: if (!sessionLocked) Qt.callLater(launchNext)
+
+  function letGo(id) {
+    resting = resting.filter(function(p) { return p.id !== id })
+    if (openNote && openNote.id === id) openNote = null
+    saveInbox()
+  }
+  function markOpened(id) {
+    var changed = false
+    var from = ""
+    var next = resting.map(function(p) { if (p.id === id && !p.opened) { changed = true; p.opened = true; from = p.from } return p })
+    if (changed) { resting = next; saveInbox(); acknowledge(from, id, "opened") }
+  }
+
+  // ---------------------------------------------------------------- listening
+
+  property bool listening: false
+  readonly property bool shouldListen: linkState === "linked" && validName(user)
+  onShouldListenChanged: listenProc.running = shouldListen
+
+  Process {
+    id: listenProc
+    command: ["bash", root.helper, "listen", root.user]
+    stdout: SplitParser {
+      onRead: function(line) {
+        if (!line || line.length > 20000) return
+        var o = null
+        try { o = JSON.parse(line) } catch (e) { return }
+        if (!o || typeof o !== "object") return
+        if (o.event === "listening") { root.listening = true; return }
+        if (o.event === "offline") { root.listening = false; return }
+        if (o.event === "ack") { root.receipt(o); return }
+        if (o.event === "plane") root.arrive(o)
+      }
+    }
+    onExited: function() {
+      root.listening = false
+      if (root.shouldListen) relisten.restart()
+    }
+  }
+  Timer { id: relisten; interval: 15000; onTriggered: if (root.shouldListen) listenProc.running = true }
+
+  // ---------------------------------------------------------------- throwing
+
+  property bool composerOpen: false
+  property string composerTo: ""
+  property string sendState: ""      // "", sending, sent, error
+  property string sendError: ""
+  property string lastSentTo: ""
+
+  function compose(to) {
+    composerTo = validName(to) ? to : ""
+    sendState = ""
+    sendError = ""
+    openNote = null
+    composerOpen = true
+    if (linkState === "offline" || linkState === "unknown") check()
+  }
+  function closeComposer() { composerOpen = false }
+
+  FileView {
+    id: outbox
+    path: root.stateDir + "/outbox.json"
+    atomicWrites: true
+    blockWrites: true
+    printErrors: false
+  }
+  function send(to, text, paperName) {
+    to = String(to || "").trim().replace(/^@/, "")
+    if (!validName(to)) { sendState = "error"; sendError = "baduser"; return false }
+    if (!String(text || "").trim()) { sendState = "error"; sendError = "empty"; return false }
+    if (sendProc.running) return false
+    paper = Flight.PAPERS[paperName] ? paperName : "airmail"
+    lastSentTo = to
+    outbox.setText(JSON.stringify({ text: String(text).slice(0, 1500), paper: paper }))
+    sendState = "sending"
+    sendError = ""
+    sendProc.command = ["bash", helper, "send", user, to, stateDir + "/outbox.json"]
+    sendProc.running = true
+    return true
+  }
+  Process {
+    id: sendProc
+    stdout: StdioCollector { id: sendOut }
+    stderr: StdioCollector { id: sendErr }
+    onExited: function(code) {
+      if (code === 0) {
+        root.sendState = "sent"
+        root.rememberFriend(root.lastSentTo)
+        outbox.setText("")
+        var m = /^sent ([0-9a-f]{8,64})/.exec(String(sendOut.text || "").trim())
+        if (m) root.recordSent(m[1], root.lastSentTo)
+        root.flash("sent")
+      } else {
+        root.sendState = "error"
+        var e = String(sendErr.text || "").trim().split("\n").pop()
+        root.sendError = /^(nokeys|offline|baduser|nokey|sign|seal|badnote|missing:[a-z-]+)$/.test(e) ? e : "failed"
+      }
+    }
+  }
+
+
+  // ---------------------------------------------------------------- receipts
+
+  // planes you threw: {id, to, ts, state: flying | landed | opened}
+  property var sent: []
+  FileView {
+    id: sentFile
+    path: root.stateDir + "/sent.json"
+    atomicWrites: true
+    blockWrites: true
+    printErrors: false
+    onLoaded: {
+      var o = null
+      try { o = JSON.parse(text()) } catch (e) { o = null }
+      if (o && Array.isArray(o.sent)) root.sent = o.sent.filter(function(x) {
+        return x && /^[0-9a-f]{8,64}$/.test(String(x.id)) && root.validName(x.to) && ["flying", "landed", "opened"].indexOf(x.state) >= 0
+      }).slice(-30)
+    }
+  }
+  function recordSent(id, to) {
+    sent = sent.concat([{ id: id, to: to, ts: Math.floor(Date.now() / 1000), state: "flying" }]).slice(-30)
+    sentFile.setText(JSON.stringify({ sent: sent }) + "\n")
+  }
+  function receipt(o) {
+    if (!o || !/^[0-9a-f]{8,64}$/.test(String(o.ref)) || !validName(o.from)) return
+    var rank = { flying: 0, landed: 1, opened: 2 }
+    var hit = null
+    var next = sent.map(function(x) {
+      if (x.id === o.ref && x.to.toLowerCase() === String(o.from).toLowerCase() && rank[o.state] > rank[x.state]) { hit = x; return { id: x.id, to: x.to, ts: x.ts, state: o.state } }
+      return x
+    })
+    if (!hit) return
+    sent = next
+    sentFile.setText(JSON.stringify({ sent: sent }) + "\n")
+    if (o.state === "landed") notify(strings.t("notify.landed.title").split("%1").join(hit.to), strings.t("notify.landed.body"))
+    else notify(strings.t("notify.opened.title").split("%1").join(hit.to), strings.t("notify.opened.body"))
+    flash(o.state)
+  }
+
+  // receipts go out one at a time
+  property var ackQueue: []
+  function acknowledge(to, ref, state) {
+    if (!validName(to) || !validName(user)) return
+    ackQueue = ackQueue.concat([[to, ref, state]])
+    pumpAcks()
+  }
+  function pumpAcks() {
+    if (ackProc.running || !ackQueue.length) return
+    var a = ackQueue[0]
+    ackQueue = ackQueue.slice(1)
+    ackProc.command = ["bash", helper, "ack", user, a[0], a[1], a[2]]
+    ackProc.running = true
+  }
+  Process { id: ackProc; onExited: Qt.callLater(root.pumpAcks) }
+
+  // ---------------------------------------------------------------- telling you
+
+  function excerpt(t) {
+    t = String(t || "").replace(/\s+/g, " ").trim()
+    return t.length > 90 ? t.slice(0, 88) + "…" : t
+  }
+  // notifications may render markup, so nothing from a plane reaches them raw
+  function plain(t) { return String(t || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;") }
+  property var noteQueue: []
+  function notify(title, body) {
+    noteQueue = noteQueue.concat([[plain(title), plain(body)]])
+    pumpNotes()
+  }
+  function pumpNotes() {
+    if (notifyProc.running || !noteQueue.length) return
+    var n = noteQueue[0]
+    noteQueue = noteQueue.slice(1)
+    notifyProc.command = ["notify-send", "--app-name=Paper Planes", "--icon=mail-send", "--", n[0], n[1]]
+    notifyProc.running = true
+  }
+  Process { id: notifyProc; onExited: Qt.callLater(root.pumpNotes) }
+
+  // What the bar shows, most important first.
+  property string flashState: ""     // sent | landed | opened, for a few seconds
+  function flash(what) { flashState = what; flashTimer.restart() }
+  Timer { id: flashTimer; interval: 9000; onTriggered: root.flashState = "" }
+  readonly property int unreadCount: {
+    var n = 0
+    for (var i = 0; i < resting.length; i++) if (!resting[i].opened) n++
+    return n + arrivals.length + (flying ? 1 : 0)
+  }
+  readonly property int inFlightCount: {
+    var n = 0, now = Date.now() / 1000
+    for (var i = 0; i < sent.length; i++) if (sent[i].state === "flying" && now - sent[i].ts < 12 * 3600) n++
+    return n
+  }
+  readonly property string barState: {
+    if (linkState === "missing") return "broken"
+    if (linkState !== "linked") return "setup"
+    if (flying) return "incoming"
+    if (unreadCount > 0) return "unread"
+    if (sendState === "sending") return "sending"
+    if (flashState) return flashState
+    if (!listening) return "offline"
+    if (inFlightCount > 0) return "waiting"
+    return "ready"
+  }
+
+  // ---------------------------------------------------------------- reading
+
+  property var openNote: null        // the plane being read
+  property bool noteFromBar: false
+  function read(id, fromBar) {
+    for (var i = 0; i < resting.length; i++) if (resting[i].id === id) {
+      composerOpen = false
+      noteFromBar = !!fromBar
+      openNote = resting[i]
+      markOpened(id)
+      return
+    }
+  }
+  function closeNote() { openNote = null }
+
+  // ---------------------------------------------------------------- windows
+
+  // planes in the air
+  PanelWindow {
+    id: skyWindow
+    screen: root.targetScreen
+    visible: !!root.flying || skyScene.throwing
+    color: "transparent"
+    anchors { top: true; bottom: true; left: true; right: true }
+    exclusionMode: ExclusionMode.Ignore
+    WlrLayershell.namespace: "omarchy-paperplanes-sky"
+    WlrLayershell.layer: WlrLayer.Overlay
+    WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+    mask: Region {}
+
+    Sky {
+      id: skyScene
+      anchors.fill: parent
+      flight: root.flying
+      floorY: root.floorY
+      onLanded: function(plane) { root.land(plane) }
+    }
+  }
+
+  // one small window for each plane on the floor
+  Variants {
+    model: root.resting
+
+    PanelWindow {
+      id: perchWindow
+      required property var modelData
+      readonly property var box: Flight.restBox(root.planeLength)
+      screen: root.targetScreen
+      visible: !root.sessionLocked && !(root.openNote && root.openNote.id === modelData.id)
+      color: "transparent"
+      implicitWidth: box.w
+      implicitHeight: box.h
+      anchors { bottom: true; left: true }
+      margins { left: Math.max(0, Math.round(modelData.x - box.w / 2)); bottom: 0 }
+      exclusionMode: ExclusionMode.Ignore
+      WlrLayershell.namespace: "omarchy-paperplanes-perch"
+      WlrLayershell.layer: WlrLayer.Top
+      WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+      mask: Region { item: perch.hitArea }
+
+      Perch {
+        id: perch
+        anchors.fill: parent
+        plane: perchWindow.modelData
+        length: root.planeLength
+        floorOffset: root.screenH - root.floorY
+        fromLabel: root.strings.t("perch.from").arg(perchWindow.modelData.from)
+        onOpenRequested: root.read(perchWindow.modelData.id, false)
+      }
+    }
+  }
+
+  // the sheet you write on
+  PanelWindow {
+    id: composerWindow
+    screen: root.targetScreen
+    visible: root.composerOpen
+    color: "transparent"
+    anchors { top: true; bottom: true; left: true; right: true }
+    exclusionMode: ExclusionMode.Ignore
+    WlrLayershell.namespace: "omarchy-paperplanes-compose"
+    WlrLayershell.layer: WlrLayer.Overlay
+    WlrLayershell.keyboardFocus: composer.folding ? WlrKeyboardFocus.None : WlrKeyboardFocus.Exclusive
+
+    Composer {
+      id: composer
+      anchors.fill: parent
+      service: root
+      active: root.composerOpen
+      onThrown: function(x, y, paperName, seed) { skyScene.throwFrom(x, y, paperName, seed); root.composerOpen = false }
+      onDismissed: root.composerOpen = false
+    }
+  }
+
+  // a note you have opened
+  PanelWindow {
+    id: noteWindow
+    screen: root.targetScreen
+    visible: !!root.openNote || !!noteView.shownPlane
+    color: "transparent"
+    anchors { top: true; bottom: true; left: true; right: true }
+    exclusionMode: ExclusionMode.Ignore
+    WlrLayershell.namespace: "omarchy-paperplanes-note"
+    WlrLayershell.layer: WlrLayer.Overlay
+    WlrLayershell.keyboardFocus: WlrKeyboardFocus.OnDemand
+
+    NoteView {
+      id: noteView
+      anchors.fill: parent
+      service: root
+      plane: root.openNote
+      length: root.planeLength
+      floorY: root.floorY
+      onReplyRequested: function(to) { root.closeNote(); root.compose(to) }
+      onLetGo: function(id) { root.letGo(id) }
+      onClosed: root.closeNote()
+    }
+  }
+
+  Component.onCompleted: configFile.path = configFile.path
+}
