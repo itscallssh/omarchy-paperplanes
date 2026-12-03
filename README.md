@@ -13,6 +13,12 @@ omarchy plugin add https://github.com/itscallssh/omarchy-paperplanes --enable
 omarchy bar put io.github.itscallssh.paperplanes --section right
 ```
 
+## Update
+
+```bash
+omarchy plugin update io.github.itscallssh.paperplanes --yes && omarchy restart shell
+```
+
 It needs `age`, `jq`, `curl` and `ssh-keygen` (`sudo pacman -S age` if you don't have it).
 
 ## First time
