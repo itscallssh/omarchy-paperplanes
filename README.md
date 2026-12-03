@@ -21,17 +21,40 @@ Click the plane in the bar. Paper Planes asks for your GitHub name (it fills it 
 
 ## Using it
 
-- **Click** the bar icon to write. Type a GitHub name, write, pick the paper, and press **Fold & throw** (or Ctrl+Enter).
+**The quick throw.** Click the bar icon, or press **Super+Shift+P** anywhere, type `@name` and what you want to say, and press **Enter**. That's it: the strip folds away and the plane goes.
+
+```
+@dhh  your bonsai is ridiculous, in the best way
+```
+
+- Names come up as you type: people you've thrown to first, then everyone on GitHub, with their picture. **Tab** or **Enter** picks one.
+- As soon as you've picked someone you can see whether they can catch it: **online**, **has Paper Planes**, or **hasn't installed it yet**. For someone who hasn't, **Copy invite** copies a short note with the one-line install for them to paste. A plane you throw anyway waits 12 hours, so it still lands if they install it today.
+- **Shift+Enter** opens the full sheet, where you pick the paper and write something longer.
+- The first time, the quick throw offers **Add Super+Shift+P**. It adds one line to `~/.config/hypr/bindings.conf`:
+  `bindd = SUPER SHIFT, P, Throw a paper plane, exec, omarchy-shell shell toggle io.github.itscallssh.paperplanes`
+
+**From the terminal.**
+
+```bash
+planes to dhh "see you at the meetup"
+git log -1 --format=%s | planes to tobi
+```
+
+(`planes` lives in the plugin folder; link it into your PATH with `ln -s ~/.config/omarchy/plugins/io.github.itscallssh.paperplanes/planes ~/.local/bin/planes`.)
+
+**Catching planes.**
+
 - Planes that land for you rest along the bottom of the screen. An unread one carries a red seal. Point at one to see who sent it; click to open it.
 - On an open note: **Throw one back**, **Keep** (it folds back up and returns to its spot), or **Let it go**.
-- **Right-click** the bar icon to open the newest plane waiting for you.
+- **Right-click** the bar icon to open the newest plane waiting for you. **Middle-click** opens the full sheet.
 - You get a notification when a plane is coming in for you, when yours lands on their desktop, and when they open it. Receipts are sealed and signed like planes, so they can't be faked.
 - The bar icon shows what's happening: not set up, offline, sending, still in the air, landed (green dot), opened, or planes waiting for you (red seal with a count).
 
-The person you throw to needs Paper Planes too, and an SSH key on their GitHub account. Planes are held for 12 hours, so one thrown while they're away lands when they come back.
+The person you throw to needs Paper Planes too (the quick throw tells you when they don't). Planes are held for 12 hours, so one thrown while they're away lands when they come back.
 
 ## How it works, and what it can see
 
+- To see whether someone has Paper Planes, your computer sends theirs a sealed, signed knock and theirs answers the same way. Nothing about it is public. Name suggestions come from GitHub's public user search, and pictures from github.com.
 - Your identity is your GitHub name. Each computer has its own plane key in `~/.local/state/omarchy/paperplanes/`, and you add its public half to your GitHub account.
 - A plane is **signed** with your plane key and **sealed with [age](https://age-encryption.org) to the recipient's public SSH keys** from `github.com/<name>.keys`. Only they can open it, and their computer checks the signature against the keys on *your* GitHub account, so nobody can throw a plane in your name.
 - Sealed planes travel through [ntfy.sh](https://ntfy.sh), a public relay, on a topic derived from the recipient's name. The relay sees ciphertext, a topic, and the time; never the text or who sent it.

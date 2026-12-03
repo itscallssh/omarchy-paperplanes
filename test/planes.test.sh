@@ -42,4 +42,20 @@ for_alice="$(as bob pack bob alice "$tmp/n.json")"
 # names are checked before they are used
 ! as alice send alice 'bob;rm -rf ~' "$tmp/n.json" 2>/dev/null
 ! as alice check '../etc' 2>/dev/null
+# who has keys
+[[ "$(as alice who bob)" == yes ]]
+[[ "$(as alice who nobody-here)" == nouser ]]
+: > "$tmp/gh/dave.keys"
+[[ "$(as alice who dave)" == nokeys ]]
+[[ "$(as alice who 'a;b')" == nouser ]]
+# ping and pong
+echo '{"kind":"ping"}' > "$tmp/ping.json"
+ping="$(as alice pack alice bob "$tmp/ping.json")"
+got="$(printf '%s' "$ping" | as bob unpack bob)"
+[[ "$(jq -r .event <<<"$got")" == ping && "$(jq -r .from <<<"$got")" == alice ]]
+jq -nc --arg r "$(jq -r .id <<<"$got")" '{kind:"pong", ref:$r}' > "$tmp/pong.json"
+got2="$(as bob pack bob alice "$tmp/pong.json" | as alice unpack alice)"
+[[ "$(jq -r .event <<<"$got2")" == pong && "$(jq -r .ref <<<"$got2")" == "$(jq -r .id <<<"$got")" ]]
+# a terminal throw needs setup first
+! as carol to bob hello 2>/dev/null
 echo "planes: all tests passed"

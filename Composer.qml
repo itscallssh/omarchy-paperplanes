@@ -42,8 +42,22 @@ Item {
   }
   NumberAnimation { id: showIn; target: root; property: "shown"; from: 0; to: 1; duration: Style.duration(220); easing.type: Easing.OutCubic }
 
+  // the quick throw hands over what you'd typed
+  function prefill(text) {
+    body.text = String(text || "").slice(0, 1500)
+    Qt.callLater(function() { (toField.text ? body : toField).forceActiveFocus(); body.cursorPosition = body.text.length })
+  }
+  readonly property string toName: toField.text.trim().replace(/^@/, "")
+  readonly property var toInfo: svc && svc.validName(toName) ? svc.person(toName) : null
+  readonly property bool toBlocked: !!toInfo && (toInfo.state === "nouser" || toInfo.state === "nokeys")
+  Timer {
+    id: lookupDelay
+    interval: 450
+    onTriggered: if (root.svc && root.svc.validName(root.toName)) root.svc.lookup(root.toName)
+  }
+
   function doThrow() {
-    if (!ready || folding) return
+    if (!ready || folding || toBlocked) return
     var to = toField.text.trim().replace(/^@/, "")
     if (!svc.send(to, body.text, paperName)) return
     throwSeed = to + ":" + Date.now()
@@ -184,6 +198,8 @@ Item {
           validator: RegularExpressionValidator { regularExpression: /[A-Za-z0-9-]{0,39}/ }
           KeyNavigation.tab: body
           Keys.onReturnPressed: body.forceActiveFocus()
+          onTextChanged: { if (root.svc) root.svc.suggest(text); lookupDelay.restart() }
+          onActiveFocusChanged: if (!activeFocus && root.svc && root.svc.validName(root.toName)) root.svc.lookup(root.toName)
           Keys.onEscapePressed: root.dismissed()
           Text {
             visible: !toField.text
@@ -201,9 +217,11 @@ Item {
         y: rule.y + 10
         width: parent.width
         spacing: 6
-        visible: root.svc && root.svc.friends.length > 0
+        // friends when the name is empty, names that match while you type
+        readonly property var names: !root.svc ? [] : (toField.activeFocus && toField.text ? root.svc.suggestions.filter(function(n) { return n.toLowerCase() !== toField.text.toLowerCase() }).slice(0, 5) : (toField.text ? [] : root.svc.friends.slice(0, 5)))
+        visible: names.length > 0
         Repeater {
-          model: root.svc ? root.svc.friends.slice(0, 5) : []
+          model: chips.names
           Rectangle {
             required property var modelData
             radius: height / 2
@@ -216,9 +234,20 @@ Item {
         }
       }
 
+      WhoLine {
+        id: whoLine
+        y: (chips.visible ? chips.y + chips.height : rule.y) + 10
+        width: toRow.width             // clear of the stamp
+        lines: 3
+        svc: root.svc
+        name: root.toName
+        ink: root.ink
+        visible: !chips.visible && !!root.toInfo
+      }
+
       Flickable {
         id: bodyFlick
-        y: (chips.visible ? chips.y + chips.height : rule.y) + 16
+        y: (whoLine.visible ? whoLine.y + whoLine.height : (chips.visible ? chips.y + chips.height : rule.y)) + 16
         width: parent.width
         height: footer.y - y - 10
         contentHeight: body.paintedHeight + 8
@@ -309,7 +338,7 @@ Item {
           Rectangle {
             id: throwButton
             anchors.right: parent.right
-            readonly property bool can: toField.text.length > 0 && body.text.trim().length > 0
+            readonly property bool can: toField.text.length > 0 && body.text.trim().length > 0 && !root.toBlocked
             height: throwLabel.implicitHeight + 14
             width: throwLabel.implicitWidth + 26
             radius: height / 2

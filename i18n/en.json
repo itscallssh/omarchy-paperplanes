@@ -63,5 +63,20 @@
   "notify.landed.title": "Your plane landed on @%1's desktop",
   "notify.landed.body": "It's resting at the foot of their screen, waiting to be opened.",
   "notify.opened.title": "@%1 opened your plane",
-  "notify.opened.body": "They unfolded it and read it."
+  "notify.opened.body": "They unfolded it and read it.",
+  "who.checking": "Looking for @%1…",
+  "who.online": "@%1 is online and has Paper Planes.",
+  "who.installed": "@%1 has Paper Planes. If they're away, it waits up to 12 hours.",
+  "who.unknown": "@%1 doesn't seem to have Paper Planes yet. Ask them to install it first.",
+  "who.nokeys": "@%1 hasn't installed Paper Planes yet. Ask them to install it first.",
+  "who.nouser": "There's no @%1 on GitHub.",
+  "who.offline": "Can't check @%1 right now. You can still throw it.",
+  "who.you": "That's you. It'll land right here.",
+  "who.invite": "Copy invite",
+  "who.copied": "Copied",
+  "invite.text": "I want to throw you a paper plane ✈ Install Paper Planes for Omarchy to catch it (from @%1):\n%2",
+  "quick.hint": "@name  and what you want to say",
+  "quick.keys": "Enter throw  ·  Tab complete  ·  Shift+Enter full page  ·  Esc close",
+  "quick.bind": "Add Super+Shift+P",
+  "tooltip.copied": "Invite copied. Paste it to your friend."
 }

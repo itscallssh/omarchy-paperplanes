@@ -535,7 +535,7 @@ function paintSheet(ctx, x, y, w, h, paper, seed, creased, stamp) {
 
   if (name === "airmail") {
     // the red and blue chevrons round the edge
-    var bw = Math.max(5, w * 0.022), step = bw * 2.6
+    var bw = Math.max(5, Math.min(w, h * 0.72) * 0.022), step = bw * 2.6
     ctx.save()
     // the band between the edge and an inner rectangle (drawn the other way round)
     ctx.beginPath()

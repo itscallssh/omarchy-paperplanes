@@ -101,6 +101,7 @@ Item {
         if (root.validName(o.user)) root.user = o.user
         if (Array.isArray(o.friends)) root.friends = o.friends.filter(root.validName).slice(0, 12)
         if (typeof o.paper === "string" && Flight.PAPERS[o.paper]) root.paper = o.paper
+        if (Array.isArray(o.known)) root.known = o.known.filter(root.validName).slice(0, 200)
       }
       root.configLoaded = true
       root.boot()
@@ -108,7 +109,7 @@ Item {
     onLoadFailed: { root.configLoaded = true; root.boot() }
   }
   function saveConfig() {
-    configFile.setText(JSON.stringify({ user: user, friends: friends, paper: paper }, null, 2) + "\n")
+    configFile.setText(JSON.stringify({ user: user, friends: friends, paper: paper, known: known }, null, 2) + "\n")
   }
 
   function boot() {
@@ -288,7 +289,9 @@ Item {
         if (!o || typeof o !== "object") return
         if (o.event === "listening") { root.listening = true; return }
         if (o.event === "offline") { root.listening = false; return }
+        if (root.validName(o.from) && o.event !== "pong") root.markKnown(o.from)
         if (o.event === "ack") { root.receipt(o); return }
+        if (o.event === "pong") { root.gotPong(o); return }
         if (o.event === "plane") root.arrive(o)
       }
     }
@@ -308,6 +311,7 @@ Item {
   property string lastSentTo: ""
 
   function compose(to) {
+    quickOpen = false
     composerTo = validName(to) ? to : ""
     sendState = ""
     sendError = ""
@@ -358,6 +362,181 @@ Item {
     }
   }
 
+
+
+  // ---------------------------------------------------------------- who's who
+
+  // Names whose computers have talked to ours: they have Paper Planes.
+  property var known: []
+  function isKnown(n) {
+    n = String(n || "").toLowerCase()
+    for (var i = 0; i < known.length; i++) if (String(known[i]).toLowerCase() === n) return true
+    return false
+  }
+  function markKnown(n) {
+    if (!validName(n) || isKnown(n)) return
+    known = [n].concat(known).slice(0, 200)
+    saveConfig()
+  }
+
+  // What we know about a name you are typing:
+  //   checking | online | installed | unknown | nokeys | nouser | offline | you
+  property var people: ({})
+  property int peopleRev: 0
+  function person(n) { peopleRev; return people[String(n || "").toLowerCase()] || null }
+  function setPerson(n, state) {
+    var next = {}
+    for (var k in people) next[k] = people[k]
+    next[String(n).toLowerCase()] = { state: state, at: Date.now() }
+    people = next
+    peopleRev++
+  }
+  property string lookingUp: ""
+  property string pingRef: ""
+  function lookup(n) {
+    n = String(n || "").trim().replace(/^@/, "")
+    if (!validName(n)) return
+    if (n.toLowerCase() === String(user).toLowerCase()) { setPerson(n, "you"); return }
+    var p = person(n)
+    if (p && p.state !== "checking" && p.state !== "offline" && Date.now() - p.at < 90000) return
+    if (p && p.state === "checking" && lookingUp.toLowerCase() === n.toLowerCase()) return
+    lookingUp = n
+    setPerson(n, "checking")
+    if (whoProc.running) whoProc.running = false
+    whoProc.name = n
+    whoProc.command = ["bash", helper, "who", n]
+    whoProc.running = true
+  }
+  Process {
+    id: whoProc
+    property string name: ""
+    stdout: StdioCollector { id: whoOut }
+    onExited: function(code) {
+      var n = whoProc.name
+      if (n !== root.lookingUp) return
+      var out = String(whoOut.text || "").trim()
+      if (code !== 0) { root.setPerson(n, "offline"); return }
+      if (out === "nouser" || out === "nokeys") { root.setPerson(n, out); return }
+      if (out !== "yes") { root.setPerson(n, "offline"); return }
+      // they could have it: knock and see if their computer answers
+      if (!root.listening || !root.validName(root.user)) { root.setPerson(n, root.isKnown(n) ? "installed" : "unknown"); return }
+      pingProc.name = n
+      pingProc.command = ["bash", root.helper, "ping", root.user, n]
+      pingProc.running = true
+    }
+  }
+  Process {
+    id: pingProc
+    property string name: ""
+    stdout: StdioCollector { id: pingOut }
+    onExited: function(code) {
+      var m = /^pinged ([0-9a-f]{8,64})/.exec(String(pingOut.text || "").trim())
+      if (code !== 0 || !m) { root.setPerson(pingProc.name, root.isKnown(pingProc.name) ? "installed" : "unknown"); return }
+      root.pingRef = m[1]
+      pongWait.name = pingProc.name
+      pongWait.restart()
+    }
+  }
+  Timer {
+    id: pongWait
+    property string name: ""
+    interval: 7000
+    onTriggered: {
+      var p = root.person(name)
+      if (p && p.state === "checking") root.setPerson(name, root.isKnown(name) ? "installed" : "unknown")
+    }
+  }
+  function gotPong(o) {
+    if (!validName(o.from)) return
+    markKnown(o.from)
+    if (o.ref === pingRef) setPerson(o.from, "online")
+  }
+
+  // names for what you've typed: friends first, then GitHub
+  property var suggestions: []
+  property string suggestFor: ""
+  function suggest(prefix) {
+    prefix = String(prefix || "").replace(/^@/, "")
+    suggestFor = prefix
+    var low = prefix.toLowerCase()
+    var local = []
+    var pool = friends.concat(known)
+    for (var i = 0; i < pool.length && local.length < 6; i++) {
+      var n = String(pool[i])
+      if ((!low || n.toLowerCase().indexOf(low) === 0) && local.indexOf(n) < 0) local.push(n)
+    }
+    suggestions = local
+    if (prefix.length >= 2 && /^[A-Za-z0-9-]+$/.test(prefix)) findDelay.restart()
+  }
+  Timer {
+    id: findDelay
+    interval: 350
+    onTriggered: {
+      if (findProc.running) findProc.running = false
+      findProc.prefix = root.suggestFor
+      findProc.command = ["bash", root.helper, "find", root.suggestFor]
+      findProc.running = true
+    }
+  }
+  Process {
+    id: findProc
+    property string prefix: ""
+    stdout: StdioCollector { id: findOut }
+    onExited: function(code) {
+      if (prefix !== root.suggestFor) return
+      var got = String(findOut.text || "").split("\n").filter(root.validName)
+      var all = root.suggestions.slice()
+      for (var i = 0; i < got.length && all.length < 6; i++) {
+        var dup = false
+        for (var j = 0; j < all.length; j++) if (all[j].toLowerCase() === got[i].toLowerCase()) dup = true
+        if (!dup) all.push(got[i])
+      }
+      root.suggestions = all
+    }
+  }
+
+  // for friends who don't have it yet
+  readonly property string repoUrl: "https://github.com/itscallssh/omarchy-paperplanes"
+  function inviteText(n) {
+    return strings.t("invite.text").split("%1").join(user || "").split("%2").join("omarchy plugin add " + repoUrl + " --enable")
+  }
+  function copyInvite(n) {
+    copyProc.command = ["wl-copy", "--", inviteText(n)]
+    copyProc.running = true
+    flash("copied")
+  }
+  property string bindState: ""
+  function bindKey() {
+    if (bindProc.running) return
+    bindProc.running = true
+  }
+  Process {
+    id: bindProc
+    command: ["bash", root.helper, "bind"]
+    stdout: StdioCollector { id: bindOut }
+    onExited: function(code) {
+      var out = String(bindOut.text || "").trim()
+      root.bindState = code === 0 && (out === "bound" || out === "unbound") ? out : "failed"
+      bindProc.command = ["bash", root.helper, "bind"]
+    }
+  }
+  function checkBind() {
+    if (bindProc.running) return
+    bindProc.command = ["bash", helper, "bind", "--check"]
+    bindProc.running = true
+  }
+
+  // ---------------------------------------------------------------- quick throw
+
+  property bool quickOpen: false
+  function quick() {
+    if (linkState !== "linked") { compose(""); return }
+    sendState = ""
+    sendError = ""
+    quickOpen = true
+    if (!bindState) checkBind()
+  }
+  function closeQuick() { quickOpen = false }
 
   // ---------------------------------------------------------------- receipts
 
@@ -552,6 +731,29 @@ Item {
       active: root.composerOpen
       onThrown: function(x, y, paperName, seed) { skyScene.throwFrom(x, y, paperName, seed); root.composerOpen = false }
       onDismissed: root.composerOpen = false
+    }
+  }
+
+  // the quick throw: @name and a line, then Enter
+  PanelWindow {
+    id: quickWindow
+    screen: root.targetScreen
+    visible: root.quickOpen
+    color: "transparent"
+    anchors { top: true; bottom: true; left: true; right: true }
+    exclusionMode: ExclusionMode.Ignore
+    WlrLayershell.namespace: "omarchy-paperplanes-quick"
+    WlrLayershell.layer: WlrLayer.Overlay
+    WlrLayershell.keyboardFocus: root.quickOpen ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+
+    QuickThrow {
+      id: quickThrow
+      anchors.fill: parent
+      service: root
+      active: root.quickOpen
+      onThrown: function(x, y, paperName, seed) { skyScene.throwFrom(x, y, paperName, seed); root.quickOpen = false }
+      onExpand: function(to, text) { root.quickOpen = false; root.compose(to); composer.prefill(text) }
+      onDismissed: root.quickOpen = false
     }
   }
 

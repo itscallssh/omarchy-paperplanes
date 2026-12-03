@@ -15,6 +15,11 @@
 #   planes reach USER          can planes be sent to USER? (they have a key)
 #   planes send ME TO FILE     fold FILE ({"text","paper"} JSON) and throw it
 #   planes ack ME TO ID STATE  tell TO their plane ID has landed or been opened
+#   planes who NAME            is NAME on GitHub with keys? yes|nokeys|nouser
+#   planes find PREFIX         GitHub names starting with PREFIX, one per line
+#   planes ping ME TO          ask TO's computer if it has Paper Planes running
+#   planes to NAME [TEXT]      throw TEXT (or stdin) from the terminal
+#   planes bind                add Super+Shift+P to Hyprland for the quick throw
 #   planes listen ME           wait for planes; prints one JSON line per plane
 #                              or receipt
 #
@@ -106,6 +111,10 @@ pack() {
   jq -c --arg from "$me" --arg to "$to" --argjson ts "$(date +%s)" --arg id "$id" --argjson max "$MAX_TEXT" \
     'if .kind == "ack" then
        {v: 1, kind: "ack", id: $id, from: $from, to: $to, ts: $ts, ref: (.ref | tostring | .[0:64]), state: (.state | tostring | .[0:12])}
+     elif .kind == "ping" then
+       {v: 1, kind: "ping", id: $id, from: $from, to: $to, ts: $ts}
+     elif .kind == "pong" then
+       {v: 1, kind: "pong", id: $id, from: $from, to: $to, ts: $ts, ref: (.ref | tostring | .[0:64])}
      else
        {v: 1, kind: "note", id: $id, from: $from, to: $to, ts: $ts,
         text: ((.text // "") | tostring | .[0:$max]),
@@ -151,7 +160,12 @@ unpack() {
   ssh-keygen -Y verify -f "$tmp/allowed" -I "$(lower "$from")" -n "$NS" -s "$tmp/note.sig" < "$tmp/note.json" >/dev/null 2>&1 || return 1
   printf '%s\n' "$id" >> "$STATE/seen"
   tail -n 500 "$STATE/seen" > "$STATE/seen.tmp" && mv "$STATE/seen.tmp" "$STATE/seen"
-  if [[ "$(jq -r '.kind // "note"' "$tmp/note.json")" == "ack" ]]; then
+  local kind; kind="$(jq -r '.kind // "note"' "$tmp/note.json")"
+  if [[ "$kind" == "ping" ]]; then
+    jq -c '{event: "ping", id, from, ts}' "$tmp/note.json"
+  elif [[ "$kind" == "pong" ]]; then
+    jq -c 'select(.ref | tostring | test("^[0-9a-f]{8,64}$")) | {event: "pong", id, from, ts, ref}' "$tmp/note.json"
+  elif [[ "$kind" == "ack" ]]; then
     jq -c 'select((.ref | tostring | test("^[0-9a-f]{8,64}$")) and (.state == "landed" or .state == "opened"))
            | {event: "ack", id, from, ts, ref, state}' "$tmp/note.json"
   else
@@ -189,6 +203,94 @@ cmd_ack() {
   echo "acked"
 }
 
+post() {   # post RECIPIENT SEALED
+  curl -fsS --max-time 20 --retry 2 --retry-delay 1 --retry-connrefused -X POST -H "Content-Type: text/plain" --data-binary "PP1:$2" "$RELAY/$(topic "$1")" >/dev/null 2>&1 || die "offline" 3
+}
+
+# Is this a GitHub account, and can a plane be sealed to it?
+cmd_who() {
+  valid_user "$1" || { echo "nouser"; return 0; }
+  local url; url="$(printf "$KEYS_URL" "$(lower "$1")")"
+  local code body
+  body="$(curl -sSL --max-time 12 --max-filesize 131072 -w '\n%{http_code}' "$url" 2>/dev/null)" || {
+    [[ "$url" == file://* ]] && { echo "nouser"; return 0; }
+    die "offline" 3
+  }
+  code="${body##*$'\n'}"; body="${body%$'\n'*}"
+  case "$code" in
+    404) echo "nouser" ;;
+    200) if grep -q '^ssh-ed25519 ' <<<"$body"; then echo "yes"; else echo "nokeys"; fi ;;
+    *) # a local key list (tests) has no status code
+       [[ "$url" == file://* ]] || die "offline" 3
+       if grep -q '^ssh-ed25519 ' <<<"$body"; then echo "yes"; else echo "nokeys"; fi ;;
+  esac
+}
+
+# GitHub names that start with what you've typed (GitHub allows a few of
+# these a minute without a login, which is plenty for typing).
+cmd_find() {
+  need jq curl
+  local q="$1"
+  [[ "$q" =~ ^[A-Za-z0-9-]{1,39}$ ]] || return 0
+  curl -fsSL --max-time 8 -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/search/users?q=${q}+in:login&per_page=6" 2>/dev/null \
+    | jq -r '.items[]?.login // empty' 2>/dev/null \
+    | while IFS= read -r n; do valid_user "$n" && printf '%s\n' "$n"; done | head -n 6
+}
+
+cmd_ping() {
+  need jq age ssh-keygen curl gzip base64
+  local me="$1" to="$2"
+  valid_user "$me" && valid_user "$to" || die "baduser" 2
+  [[ -s "$KEY" ]] || die "nokey" 2
+  local f; f="$(mktemp)"; echo '{"kind":"ping"}' > "$f"
+  local sealed; sealed="$(pack "$me" "$to" "$f")"; local rc=$?; rm -f "$f"
+  (( rc == 0 )) && [[ -n "$sealed" ]] || die "nokeys" 1
+  post "$to" "$sealed"
+  printf 'pinged %s\n' "$(cat "$STATE/.lastid" 2>/dev/null)"
+}
+
+pong() {   # pong ME TO REF, at most once every 20 s per sender
+  local me="$1" to="$2" ref="$3" mark="$STATE/pong-$(lower "$2")"
+  [[ "$ref" =~ ^[0-9a-f]{8,64}$ ]] || return 0
+  if [[ -e "$mark" ]] && (( $(date +%s) - $(stat -c %Y "$mark") < 20 )); then return 0; fi
+  touch "$mark"
+  local f; f="$(mktemp)"
+  jq -nc --arg ref "$ref" '{kind: "pong", ref: $ref}' > "$f"
+  local sealed; sealed="$(pack "$me" "$to" "$f")"; rm -f "$f"
+  [[ -n "$sealed" ]] && post "$to" "$sealed"
+}
+
+# From the terminal: planes to dhh "hello", or: echo hello | planes to dhh
+cmd_to() {
+  need jq
+  local to="${1#@}"; shift || true
+  valid_user "$to" || die "usage: planes to NAME [TEXT]" 2
+  local me; me="$(jq -r '.user // ""' "$STATE/config.json" 2>/dev/null)"
+  valid_user "$me" || die "Set up Paper Planes first: click the plane in the bar." 2
+  local text="$*"
+  [[ -n "$text" ]] || text="$(head -c 6000)"
+  [[ -n "${text//[[:space:]]/}" ]] || die "Nothing to throw." 2
+  local f; f="$(mktemp)"
+  jq -nc --arg t "$text" --arg p "$(jq -r '.paper // "airmail"' "$STATE/config.json" 2>/dev/null)" '{text: $t, paper: $p}' > "$f"
+  local out; out="$(cmd_send "$me" "$to" "$f")"; local rc=$?; rm -f "$f"
+  (( rc == 0 )) || exit $rc
+  printf 'Thrown to @%s.\n' "$to"
+  printf '%s\n' "$out" >> "$STATE/cli-sent"
+}
+
+# Super+Shift+P opens the quick throw.
+cmd_bind() {
+  local conf="${XDG_CONFIG_HOME:-$HOME/.config}/hypr/bindings.conf"
+  local line='bindd = SUPER SHIFT, P, Throw a paper plane, exec, omarchy-shell shell toggle io.github.itscallssh.paperplanes'
+  [[ -f "$conf" ]] || die "nobindings" 2
+  grep -qF 'io.github.itscallssh.paperplanes' "$conf" && { echo "bound"; return 0; }
+  [[ "${1:-}" == "--check" ]] && { echo "unbound"; return 0; }
+  printf '\n# Paper Planes\n%s\n' "$line" >> "$conf"
+  command -v hyprctl >/dev/null 2>&1 && hyprctl reload >/dev/null 2>&1
+  echo "bound"
+}
+
 cmd_listen() {
   need jq age ssh-keygen curl gzip base64
   local me="$1"
@@ -216,7 +318,12 @@ cmd_listen() {
       fi
       [[ "$msg" == PP1:* ]] || continue
       local note; note="$(unpack "$me" "${msg#PP1:}")" || continue
-      [[ -n "$note" ]] && printf '%s\n' "$note"
+      [[ -n "$note" ]] || continue
+      # answer a knock only while it's fresh, not when catching up on old ones
+      if [[ "$(jq -r .event <<<"$note")" == ping ]] && (( $(date +%s) - $(jq -r '.ts // 0' <<<"$note") < 120 )); then
+        ( pong "$me" "$(jq -r .from <<<"$note")" "$(jq -r .id <<<"$note")" >/dev/null 2>&1 & )
+      fi
+      printf '%s\n' "$note"
     done < <(curl -sN --max-time 3600 "$RELAY/$t/json?since=$since" 2>/dev/null)
     echo '{"event":"offline"}'
     sleep "$wait"
@@ -233,7 +340,12 @@ case "${1:-}" in
   send) cmd_send "${2:-}" "${3:-}" "${4:-}" ;;
   listen) cmd_listen "${2:-}" ;;
   ack) cmd_ack "${2:-}" "${3:-}" "${4:-}" "${5:-}" ;;
+  who) cmd_who "${2:-}" ;;
+  find) cmd_find "${2:-}" ;;
+  ping) cmd_ping "${2:-}" "${3:-}" ;;
+  to) shift; cmd_to "$@" ;;
+  bind) cmd_bind "${2:-}" ;;
   pack) pack "${2:-}" "${3:-}" "${4:-}" ;;      # for tests
   unpack) unpack "${2:-}" "$(cat)" ;;           # for tests
-  *) die "usage: planes detect|setup|check|link|reach|send|ack|listen" 2 ;;
+  *) die "usage: planes detect|setup|check|link|reach|who|find|ping|send|to|ack|bind|listen" 2 ;;
 esac
