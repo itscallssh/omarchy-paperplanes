@@ -30,6 +30,14 @@ Item {
     strikeAnim.restart()
   }
   function lift() { strikeAnim.stop(); liftAnim.restart() }
+  // one more firm press on a mark already there: the hand comes down, the
+  // rubber squashes a little, and the ink darkens for a moment
+  function press() {
+    if (!Ink.valid(name)) return
+    liftAnim.stop(); strikeAnim.stop()
+    mark.opacity = 1
+    pressAnim.restart()
+  }
 
   Canvas {
     id: mark
@@ -70,6 +78,18 @@ Item {
       NumberAnimation { target: hand; property: "opacity"; to: 0; duration: Style.duration(140); easing.type: Easing.OutCubic }
       NumberAnimation { target: mark; property: "opacity"; from: 0.55; to: 1; duration: Style.duration(90); easing.type: Easing.OutCubic }
       NumberAnimation { target: mark; property: "scale"; from: 1.06; to: 1; duration: Style.duration(160); easing.type: Easing.OutBack; easing.overshoot: 2.2 }
+    }
+  }
+  SequentialAnimation {
+    id: pressAnim
+    ParallelAnimation {
+      NumberAnimation { target: hand; property: "opacity"; from: 0; to: 0.16; duration: Style.duration(120); easing.type: Easing.OutCubic }
+      NumberAnimation { target: hand; property: "scale"; from: 1.3; to: 1.0; duration: Style.duration(120); easing.type: Easing.OutCubic }
+      NumberAnimation { target: mark; property: "scale"; to: 0.95; duration: Style.duration(120); easing.type: Easing.OutCubic }
+    }
+    ParallelAnimation {
+      NumberAnimation { target: hand; property: "opacity"; to: 0; duration: Style.duration(200); easing.type: Easing.OutCubic }
+      NumberAnimation { target: mark; property: "scale"; to: 1; duration: Style.duration(220); easing.type: Easing.OutBack; easing.overshoot: 2.6 }
     }
   }
   SequentialAnimation {

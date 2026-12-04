@@ -325,6 +325,7 @@ Item {
 
   property bool listening: false
   // offline still listens: the helper keeps trying, and the first answer puts us right
+  onUserChanged: Qt.callLater(pump)
   readonly property bool shouldListen: (linkState === "linked" || linkState === "offline") && validName(user)
   onShouldListenChanged: listenProc.running = shouldListen
 
@@ -371,6 +372,12 @@ Item {
   }
   function closeComposer() { composerOpen = false }
 
+  // Planes you threw wait here until one of the two routes takes them. The
+  // plane on screen has already gone; this is the post behind it. A plane
+  // that can't get out right now is tried again on its own (sooner when the
+  // connection comes back), for up to a day, and survives a restart.
+  property var outQueue: []          // {to, text, paper, stamp, tries, due}
+  property var sending: null         // the one being sent now
   FileView {
     id: outbox
     path: root.stateDir + "/outbox.json"
@@ -378,42 +385,108 @@ Item {
     blockWrites: true
     printErrors: false
   }
+  FileView {
+    id: queueFile
+    path: root.stateDir + "/queue.json"
+    atomicWrites: true
+    blockWrites: true
+    printErrors: false
+    onLoaded: {
+      var o = null
+      try { o = JSON.parse(text()) } catch (e) { o = null }
+      if (o && Array.isArray(o.queue)) root.outQueue = o.queue.filter(function(j) {
+        return j && root.validName(j.to) && typeof j.text === "string" && j.text.trim() && Date.now() - Number(j.made || 0) < 86400000
+      }).map(function(j) { return { to: j.to, text: String(j.text).slice(0, 1500), paper: Flight.PAPERS[j.paper] ? j.paper : "airmail", stamp: Ink.valid(j.stamp) ? j.stamp : "", tries: 0, due: 0, made: Number(j.made) } }).slice(0, 50)
+      Qt.callLater(root.pump)
+    }
+  }
+  function saveQueue() {
+    var all = sending ? [sending].concat(outQueue) : outQueue
+    queueFile.setText(JSON.stringify({ queue: all.map(function(j) { return { to: j.to, text: j.text, paper: j.paper, stamp: j.stamp, made: j.made } }) }) + "\n")
+  }
+
   function send(to, text, paperName, stampName) {
     to = String(to || "").trim().replace(/^@/, "")
     if (!validName(to)) { sendState = "error"; sendError = "baduser"; return false }
     if (!String(text || "").trim()) { sendState = "error"; sendError = "empty"; return false }
-    if (sendProc.running) return false
     paper = Flight.PAPERS[paperName] ? paperName : "airmail"
     lastSentTo = to
-    outbox.setText(JSON.stringify({ text: String(text).slice(0, 1500), paper: paper, stamp: Ink.valid(stampName) ? stampName : "" }))
+    rememberFriend(to)
+    outQueue = outQueue.concat([{ to: to, text: String(text).slice(0, 1500), paper: paper, stamp: Ink.valid(stampName) ? stampName : "", tries: 0, due: 0, made: Date.now() }])
     sendState = "sending"
     sendError = ""
-    sendProc.command = ["bash", helper, "send", user, to, stateDir + "/outbox.json"]
-    sendProc.running = true
+    saveQueue()
+    pump()
     return true
   }
+  function pump() {
+    if (sendProc.running || sending || !outQueue.length || !validName(user)) return
+    var now = Date.now(), soonest = -1
+    for (var i = 0; i < outQueue.length; i++) {
+      if (outQueue[i].due <= now) {
+        var j = outQueue[i]
+        outQueue = outQueue.slice(0, i).concat(outQueue.slice(i + 1))
+        sending = j
+        outbox.setText(JSON.stringify({ text: j.text, paper: j.paper, stamp: j.stamp }))
+        sendProc.command = ["bash", helper, "send", user, j.to, stateDir + "/outbox.json"]
+        sendProc.running = true
+        return
+      }
+      if (soonest < 0 || outQueue[i].due < soonest) soonest = outQueue[i].due
+    }
+    if (soonest > 0) { retryTimer.interval = Math.max(500, soonest - now); retryTimer.restart() }
+  }
+  Timer { id: retryTimer; onTriggered: root.pump() }
+  // the connection came back: try what's waiting now
+  onListeningChanged: if (listening && outQueue.length) {
+    outQueue = outQueue.map(function(j) { j.due = 0; return j })
+    pump()
+  }
+  readonly property var backoff: [4, 10, 20, 40, 60, 120, 300, 600]
   Process {
     id: sendProc
     stdout: StdioCollector { id: sendOut }
     stderr: StdioCollector { id: sendErr }
     onExited: function(code) {
+      var j = root.sending
+      root.sending = null
+      outbox.setText("")
+      if (!j) { Qt.callLater(root.pump); return }
       if (code === 0) {
-        root.sendState = "sent"
-        root.rememberFriend(root.lastSentTo)
-        outbox.setText("")
         var m = /^sent ([0-9a-f]{8,64})/.exec(String(sendOut.text || "").trim())
-        if (m) root.recordSent(m[1], root.lastSentTo)
+        if (m) root.recordSent(m[1], j.to)
         root.flash("sent")
       } else {
-        root.sendState = "error"
         var e = String(sendErr.text || "").trim().split("\n").pop()
-        root.sendError = /^(noplanes|nouser|offline|ratelimited|baduser|nokey|sign|seal|badnote|missing:[a-z-]+)$/.test(e) ? e : "failed"
-        if (e === "noplanes" || e === "nouser") root.setPerson(root.lastSentTo, e)
+        e = /^(noplanes|nouser|offline|ratelimited|baduser|nokey|sign|seal|badnote|missing:[a-z-]+)$/.test(e) ? e : "failed"
+        if (e === "noplanes" || e === "nouser") root.setPerson(j.to, e)
+        var again = (e === "offline" || e === "ratelimited" || e === "failed" || e === "seal" || e === "sign") && Date.now() - j.made < 86400000
+        if (again) {
+          var wait = root.backoff[Math.min(j.tries, root.backoff.length - 1)] * 1000
+          j.tries++
+          j.due = Date.now() + wait
+          root.outQueue = root.outQueue.concat([j])
+          // say so once, the first time it has to wait
+          if (j.tries === 2) root.notify(root.strings.t("notify.waiting.title").split("%1").join(j.to), root.strings.t("notify.waiting.body"))
+        } else {
+          root.lastFailure = { to: j.to, text: j.text, paper: j.paper, stamp: j.stamp, why: e }
+          root.notify(root.strings.t("notify.failed.title").split("%1").join(j.to), root.strings.t("error." + e.replace(/:.*/, "")).split("%name").join(j.to).split("%tool").join(e.replace(/^[a-z]+:?/, "")))
+        }
       }
+      root.sendState = root.outQueue.length ? "sending" : ""
+      root.saveQueue()
+      Qt.callLater(root.pump)
     }
   }
-
-
+  // the last plane that could not be delivered at all, to write again from
+  property var lastFailure: null
+  function retryFailure() {
+    var f = lastFailure
+    if (!f) return
+    lastFailure = null
+    compose(f.to)
+    composer.prefill(f.text)
+  }
 
   // ---------------------------------------------------------------- who's who
 
@@ -503,7 +576,7 @@ Item {
     id: pongWait
     property string name: ""
     property real seen: 0
-    interval: 7000
+    interval: 14000
     onTriggered: {
       var p = root.person(name)
       if (p && p.state === "checking") root.setPerson(name, "installed", seen)
@@ -697,7 +770,8 @@ Item {
     if (linkState !== "linked" && linkState !== "offline") return "setup"
     if (flying) return "incoming"
     if (unreadCount > 0) return "unread"
-    if (sendState === "sending") return "sending"
+    if (sendProc.running) return "sending"
+    if (outQueue.length) return "queued"
     if (flashState) return flashState
     if (!listening) return "offline"
     if (inFlightCount > 0) return "waiting"

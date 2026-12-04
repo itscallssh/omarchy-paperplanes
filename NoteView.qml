@@ -48,11 +48,11 @@ Item {
 
   SequentialAnimation {
     id: openUp
-    NumberAnimation { target: root; property: "t"; from: 0; to: 1; duration: Style.duration(950); easing.type: Easing.InOutCubic }
+    NumberAnimation { target: root; property: "t"; from: 0; to: 1; duration: Style.duration(720); easing.type: Easing.OutCubic }
   }
   SequentialAnimation {
     id: foldBack
-    NumberAnimation { target: root; property: "t"; to: 0; duration: Style.duration(720); easing.type: Easing.InOutCubic }
+    NumberAnimation { target: root; property: "t"; to: 0; duration: Style.duration(620); easing.type: Easing.InOutCubic }
     ScriptAction { script: root.finish() }
   }
   SequentialAnimation {
@@ -74,8 +74,20 @@ Item {
     else closed()
   }
 
-  onTChanged: canvas.requestPaint()
-  onAwayChanged: canvas.requestPaint()
+  // the plane is drawn on a small canvas that travels with it; the opened
+  // sheet is drawn once and only moved, faded and turned after that
+  property bool stamped: false
+  onTChanged: {
+    if (t < 0.985 && shownPlane) {
+      var at = planeAt()
+      planeCanvas.x = Math.round(at.x - planeCanvas.width / 2)
+      planeCanvas.y = Math.round(at.y - planeCanvas.height / 2)
+      planeCanvas.requestPaint()
+    }
+    if (t > 0.9 && !stamped && !closing && stampName) { stamped = true; stampMark.strike() }
+    if (t < 0.5) stamped = false
+  }
+  onShownPlaneChanged: if (shownPlane) sheetCanvas.requestPaint()
 
   Rectangle {
     anchors.fill: parent
@@ -84,39 +96,57 @@ Item {
     MouseArea { anchors.fill: parent; enabled: root.t > 0.9; onClicked: root.keep() }
   }
 
+  readonly property real flatL: sheetH / 1.008
+  function planeAt() {
+    var p = shownPlane
+    var e = Flight.smooth(t)
+    var startX = p.x, startY = floorY - length * 0.11
+    var endX = sheetX + sheetW / 2, endY = sheetY + sheetH / 2
+    // it rises off the floor before it opens, in a little arc
+    var lift = Math.sin(Math.PI * Math.min(1, t * 1.1)) * height * 0.08
+    return { x: startX + (endX - startX) * e, y: startY + (endY - startY) * e - lift, e: e }
+  }
+
   Canvas {
-    id: canvas
-    anchors.fill: parent
+    id: planeCanvas
+    width: Math.ceil(root.flatL * 1.5)
+    height: width
+    visible: !!root.shownPlane && root.t < 0.985
     renderStrategy: Canvas.Cooperative
     onPaint: {
       var ctx = getContext("2d")
       ctx.clearRect(0, 0, width, height)
       var p = root.shownPlane
       if (!p) return
-      var e = Flight.smooth(root.t)
-      var flatL = root.sheetH / 1.008
-      var startX = p.x, startY = root.floorY - root.length * 0.11
-      var endX = root.sheetX + root.sheetW / 2, endY = root.sheetY + root.sheetH / 2
-      // it rises off the floor before it opens, in a little arc
-      var lift = Math.sin(Math.PI * Math.min(1, root.t * 1.1)) * root.height * 0.08
-      var cx = startX + (endX - startX) * e
-      var cy = startY + (endY - startY) * e - lift
-      if (root.t < 0.985) {
-        var unfold = Flight.smooth((root.t - 0.12) / 0.88)
-        var L = root.length + (flatL - root.length) * e
-        var pose = { dir: p.pose.dir, pitch: p.pose.pitch, yaw: p.pose.yaw * (1 - e), roll: p.pose.roll * (1 - e), depth: 1 }
-        if (root.t < 0.2) Flight.paintShadow(ctx, cx, root.floorY, root.length, root.floorY - cy, 1 - root.t * 5)
-        Flight.paintPlane(ctx, cx, cy, L, pose, p.paper, 1 - unfold)
-      }
-      if (root.t > 0.9) {
-        ctx.save()
-        ctx.globalAlpha = Math.min(1, (root.t - 0.9) / 0.085) * (1 - root.away)
-        var dy = root.away * root.height * 0.25
-        ctx.translate(root.sheetX + root.sheetW / 2, root.sheetY + root.sheetH / 2 + dy)
-        ctx.rotate(root.away * 0.25)
-        Flight.paintSheet(ctx, -root.sheetW / 2, -root.sheetH / 2, root.sheetW, root.sheetH, p.paper, p.id, 1)
-        ctx.restore()
-      }
+      var at = root.planeAt()
+      ctx.save()
+      ctx.translate(-x, -y)
+      var unfold = Flight.smooth((root.t - 0.12) / 0.88)
+      var L = root.length + (root.flatL - root.length) * at.e
+      var pose = { dir: p.pose.dir, pitch: p.pose.pitch, yaw: p.pose.yaw * (1 - at.e), roll: p.pose.roll * (1 - at.e), depth: 1 }
+      if (root.t < 0.2) Flight.paintShadow(ctx, at.x, root.floorY, root.length, root.floorY - at.y, 1 - root.t * 5)
+      Flight.paintPlane(ctx, at.x, at.y, L, pose, p.paper, 1 - unfold)
+      ctx.restore()
+    }
+  }
+
+  readonly property int sheetPad: Math.ceil(sheetW * 0.12) + 12
+  Canvas {
+    id: sheetCanvas
+    x: root.sheetX - root.sheetPad
+    y: root.sheetY - root.sheetPad + root.away * root.height * 0.25
+    width: root.sheetW + root.sheetPad * 2
+    height: root.sheetH + root.sheetPad * 2
+    rotation: root.away * 14
+    opacity: Math.min(1, Math.max(0, (root.t - 0.9) / 0.085)) * (1 - root.away)
+    visible: opacity > 0.01 && !!root.shownPlane
+    renderStrategy: Canvas.Cooperative
+    onPaint: {
+      var ctx = getContext("2d")
+      ctx.clearRect(0, 0, width, height)
+      var p = root.shownPlane
+      if (!p) return
+      Flight.paintSheet(ctx, root.sheetPad, root.sheetPad, root.sheetW, root.sheetH, p.paper, p.id, 1)
     }
   }
 
@@ -136,7 +166,9 @@ Item {
     y: root.sheetY + root.sheetH * 0.07 + root.away * root.height * 0.25
     width: root.sheetW * 0.82
     height: root.sheetH * 0.86
-    opacity: Math.max(0, (root.t - 0.93) / 0.07) * (1 - root.away * 2)
+    opacity: Math.max(0, (root.t - 0.88) / 0.1) * (1 - root.away * 2)
+    rotation: root.away * 14
+    transformOrigin: Item.Center
     visible: opacity > 0.01 && !!root.shownPlane
 
     Text {
@@ -166,7 +198,7 @@ Item {
       anchors.top: whenLine.bottom
       anchors.topMargin: 18
       anchors.bottom: buttons.top
-      anchors.bottomMargin: root.stampName ? stampMark.height * 0.62 + 6 : 14
+      anchors.bottomMargin: root.stampName ? stampMark.height * 0.7 + 8 : 14
       width: parent.width
       contentHeight: bodyText.paintedHeight
       clip: true
@@ -192,10 +224,10 @@ Item {
       name: root.stampName
       seed: root.shownPlane ? root.shownPlane.id : ""
       paperName: root.paperName
-      size: Math.round(root.sheetW * 0.25)
+      size: Math.round(root.sheetW * 0.27)
       word: root.svc && Ink.isWord(root.stampName) ? root.svc.strings.t(Ink.wordKey(root.stampName)) : ""
       x: parent.width - width + root.sheetW * 0.03
-      y: buttons.y - height + size * 0.04
+      y: buttons.y - height - 4
     }
 
     Flow {

@@ -520,17 +520,25 @@ function paintSheet(ctx, x, y, w, h, paper, seed, creased) {
   v.addColorStop(1, "rgba(0,0,0," + (dark ? 0.2 : 0.07) + ")")
   ctx.fillStyle = v
   ctx.fillRect(x, y, w, h)
-  // grain: fibres and specks
+  // grain: fibres and specks, a path per shade rather than one per fibre
+  var darkF = [], lightF = [], specks = []
   for (var i = 0; i < 240; i++) {
     var fx = x + r() * w, fy = y + r() * h, fl = 2 + r() * 8, fa = r() * Math.PI
-    ctx.strokeStyle = r() < 0.5 ? "rgba(0,0,0,0.03)" : "rgba(255,255,255," + (dark ? 0.03 : 0.1) + ")"
-    ctx.lineWidth = 0.6
-    ctx.beginPath(); ctx.moveTo(fx, fy); ctx.lineTo(fx + Math.cos(fa) * fl, fy + Math.sin(fa) * fl); ctx.stroke()
+    ;(r() < 0.5 ? darkF : lightF).push(fx, fy, fx + Math.cos(fa) * fl, fy + Math.sin(fa) * fl)
   }
-  for (var d = 0; d < 90; d++) {
-    ctx.fillStyle = "rgba(0,0,0," + (0.03 + 0.04 * r()).toFixed(3) + ")"
-    ctx.fillRect(x + r() * w, y + r() * h, 0.9, 0.9)
+  ctx.lineWidth = 0.6
+  var fibres = [[darkF, "rgba(0,0,0,0.03)"], [lightF, "rgba(255,255,255," + (dark ? 0.03 : 0.1) + ")"]]
+  for (var q = 0; q < 2; q++) {
+    var fs = fibres[q][0]
+    ctx.strokeStyle = fibres[q][1]
+    ctx.beginPath()
+    for (var j = 0; j < fs.length; j += 4) { ctx.moveTo(fs[j], fs[j + 1]); ctx.lineTo(fs[j + 2], fs[j + 3]) }
+    ctx.stroke()
   }
+  ctx.fillStyle = "rgba(0,0,0,0.05)"
+  ctx.beginPath()
+  for (var d = 0; d < 90; d++) { r(); ctx.rect(x + r() * w, y + r() * h, 0.9, 0.9) }
+  ctx.fill()
 
   if (name === "airmail") {
     // the red and blue chevrons round the edge
@@ -620,4 +628,35 @@ function paintDust(ctx, parts, age) {
     ctx.fillStyle = g
     ctx.beginPath(); ctx.arc(x, y, rr, 0, 6.29); ctx.fill()
   }
+}
+
+// ---------------------------------------------------------------- drawing small
+
+// The smallest box that holds the plane and its wake at any frame of a
+// flight, so it can be drawn on a small canvas that moves with it instead of
+// one the size of the screen.
+function wakeBox(frames, L) {
+  var n = 26, w = 0, h = 0
+  for (var i = 0; i < frames.length; i++) {
+    var x0 = frames[i].x, x1 = x0, y0 = frames[i].y, y1 = y0
+    for (var k = Math.max(0, i - n); k < i; k++) {
+      var f = frames[k]
+      var fx = f.x - f.dir * L * 0.42
+      if (fx < x0) x0 = fx; if (fx > x1) x1 = fx
+      if (f.y < y0) y0 = f.y; if (f.y > y1) y1 = f.y
+    }
+    w = Math.max(w, x1 - x0); h = Math.max(h, y1 - y0)
+  }
+  var pad = L * 0.9
+  return { w: Math.ceil(Math.min(w, 2400) + pad * 2), h: Math.ceil(Math.min(h, 1600) + pad * 2), pad: pad }
+}
+// Where that box sits at frame i: centred on the plane and its wake.
+function wakeAt(frames, i, L, box) {
+  var n = 26, x0 = frames[i].x, x1 = x0, y0 = frames[i].y, y1 = y0
+  for (var k = Math.max(0, i - n); k < i; k++) {
+    var f = frames[k], fx = f.x - f.dir * L * 0.42
+    if (fx < x0) x0 = fx; if (fx > x1) x1 = fx
+    if (f.y < y0) y0 = f.y; if (f.y > y1) y1 = f.y
+  }
+  return { x: Math.round((x0 + x1) / 2 - box.w / 2), y: Math.round((y0 + y1) / 2 - box.h / 2) }
 }

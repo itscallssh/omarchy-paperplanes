@@ -36,6 +36,7 @@ BarWidget {
     offline: "\u{F0164}",    // cloud-off
     ready: "\u{F048A}",      // send
     sending: "\u{F1163}",    // send-clock
+    queued: "\u{F1164}",     // send-clock-outline
     sent: "\u{F048A}",
     waiting: "\u{F1164}",    // send-clock-outline
     landed: "\u{F1161}",     // send-check

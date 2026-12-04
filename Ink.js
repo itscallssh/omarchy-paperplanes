@@ -126,12 +126,15 @@ function rubber(ctx, shape, s, col, o) {
     var space = latin ? px * 0.12 : 0
     ctx.textBaseline = "middle"
     ctx.textAlign = "left"
-    var tw = 0
-    for (var fit = 0; fit < 8; fit++) {
+    // measured once: text width grows in step with its size
+    var avail = w - 2 * m - s * 0.3
+    ctx.font = "bold " + px + "px \"" + family + "\""
+    var tw = latin ? measureSpaced(ctx, word, space) : ctx.measureText(word).width
+    if (tw > avail && tw > 0) {
+      px = Math.max(6, Math.floor(px * avail / tw))
+      space = latin ? px * 0.12 : 0
       ctx.font = "bold " + px + "px \"" + family + "\""
       tw = latin ? measureSpaced(ctx, word, space) : ctx.measureText(word).width
-      if (tw <= w - 2 * m - s * 0.3 || px <= 6) break
-      px = Math.round(px * 0.88); space = latin ? px * 0.12 : 0
     }
     var ty = latin ? 0 : h * 0.03
     if (latin) {
@@ -373,16 +376,27 @@ function paint(ctx, cx, cy, s, name, o) {
     ctx.beginPath(); ctx.arc(px, py, pr, 0, Math.PI * 2); ctx.fill()
   }
 
-  // the grain of the paper: specks of bare paper
-  var specks = Math.round(b.w * b.h / 10)
+  // the grain of the paper: specks of bare paper. Drawn as a handful of
+  // paths, one per shade, rather than one by one: it looks the same and
+  // costs a fraction.
+  var shades = 6, dots = [], strokes = []
+  for (var q = 0; q < shades; q++) { dots.push([]); strokes.push([]) }
+  var specks = Math.round(b.w * b.h / 14)
   for (var i = 0; i < specks; i++) {
     var x = (r() - 0.5) * b.w, y = (r() - 0.5) * b.h
     var l = light(x, y)
     if (r() > 0.25 + 0.75 * l) continue
     var a = 0.25 + 0.75 * r() * (0.4 + 0.6 * l)
-    var rad = 0.35 + 1.3 * r() * r() * Math.max(1, s / 110)
-    ctx.fillStyle = "rgba(0,0,0," + a.toFixed(3) + ")"
-    ctx.beginPath(); ctx.arc(x, y, rad, 0, Math.PI * 2); ctx.fill()
+    var rad = 0.4 + 1.4 * r() * r() * Math.max(1, s / 110)
+    dots[Math.min(shades - 1, Math.floor(a * shades))].push(x, y, rad)
+  }
+  for (var d = 0; d < shades; d++) {
+    var ds = dots[d]
+    if (!ds.length) continue
+    ctx.fillStyle = "rgba(0,0,0," + ((d + 0.5) / shades).toFixed(3) + ")"
+    ctx.beginPath()
+    for (var j = 0; j < ds.length; j += 3) { ctx.moveTo(ds[j] + ds[j + 2], ds[j + 1]); ctx.arc(ds[j], ds[j + 1], ds[j + 2], 0, Math.PI * 2) }
+    ctx.fill()
   }
   // and its fibres, short pale streaks mostly one way
   var fib = r() * Math.PI
@@ -390,9 +404,18 @@ function paint(ctx, cx, cy, s, name, o) {
   for (var f = 0; f < Math.round(s * 0.35); f++) {
     var fx = (r() - 0.5) * b.w, fy = (r() - 0.5) * b.h
     var fl = s * (0.02 + r() * 0.07), fa = fib + (r() - 0.5) * 0.5
-    ctx.strokeStyle = "rgba(0,0,0," + (0.25 + 0.45 * r() * light(fx, fy)).toFixed(3) + ")"
-    ctx.lineWidth = 0.5 + r() * 0.9
-    ctx.beginPath(); ctx.moveTo(fx, fy); ctx.lineTo(fx + Math.cos(fa) * fl, fy + Math.sin(fa) * fl); ctx.stroke()
+    var fa2 = 0.25 + 0.45 * r() * light(fx, fy)
+    r()   // (the old width draw, kept so every stamp keeps its look)
+    strokes[Math.min(shades - 1, Math.floor(fa2 * shades))].push(fx, fy, fx + Math.cos(fa) * fl, fy + Math.sin(fa) * fl)
+  }
+  ctx.lineWidth = 0.9
+  for (var e = 0; e < shades; e++) {
+    var ss = strokes[e]
+    if (!ss.length) continue
+    ctx.strokeStyle = "rgba(0,0,0," + ((e + 0.5) / shades).toFixed(3) + ")"
+    ctx.beginPath()
+    for (var z = 0; z < ss.length; z += 4) { ctx.moveTo(ss[z], ss[z + 1]); ctx.lineTo(ss[z + 2], ss[z + 3]) }
+    ctx.stroke()
   }
   ctx.restore()
 

@@ -5,9 +5,10 @@ import "Flight.js" as Flight
 import "Ink.js" as Ink
 
 // A sheet of paper in the middle of the screen. Write to someone by their
-// GitHub name, pick the paper, and throw: the writing settles, the sheet
-// folds itself into a dart, hangs a moment while it is sealed and sent, and
-// goes. If it cannot be sent it unfolds again and says why.
+// GitHub name, pick the paper, and throw: the stamp gets one last firm
+// press, the sheet folds itself into a dart and goes at once. Sealing and
+// sending happen behind it; if the plane can't get out, the service keeps
+// trying and says so in the bar and a notification.
 Item {
   id: root
 
@@ -83,37 +84,23 @@ Item {
     if (!svc.send(to, body.text, paperName, stampName)) return
     throwSeed = to + ":" + Date.now()
     folding = true
+    // a stamp gets one last firm press, so you see it go with the letter
+    if (stampName) inkMark.press()
     foldUp.restart()
   }
 
   SequentialAnimation {
     id: foldUp
-    NumberAnimation { target: root; property: "fold"; from: 0; to: 1; duration: Style.duration(1050); easing.type: Easing.InOutCubic }
-    ScriptAction { script: root.afterFold() }
-  }
-  SequentialAnimation {
-    id: unfold
-    NumberAnimation { target: root; property: "fold"; to: 0; duration: Style.duration(700); easing.type: Easing.OutCubic }
-    ScriptAction { script: { root.folding = false; body.forceActiveFocus() } }
-  }
-  function afterFold() {
-    if (!svc) return
-    if (svc.sendState === "sent") launch()
-    else if (svc.sendState === "error") unfold.restart()
-    // still sending: it hangs in the air until the courier answers
-  }
-  Connections {
-    target: root.svc
-    function onSendStateChanged() {
-      if (!root.folding || foldUp.running) return
-      if (root.svc.sendState === "sent") root.launch()
-      else if (root.svc.sendState === "error") unfold.restart()
-    }
+    PauseAnimation { duration: root.stampName ? Style.duration(380) : 0 }
+    NumberAnimation { target: root; property: "fold"; from: 0; to: 1; duration: Style.duration(820); easing.type: Easing.InOutCubic }
+    PauseAnimation { duration: Style.duration(140) }
+    ScriptAction { script: root.launch() }
   }
   function launch() {
+    var seed = throwSeed, p = paperName
     stampName = ""
     body.text = ""
-    root.thrown(width / 2, root.planeY(), paperName, throwSeed)
+    root.thrown(width / 2, root.planeY(), p, seed)
   }
 
   // where the folded dart hangs
@@ -134,30 +121,42 @@ Item {
     MouseArea { anchors.fill: parent; onClicked: if (!root.folding) root.dismissed() }
   }
 
+  // drawn once, at the size of the sheet and its shadow; showing it and
+  // scaling it in are left to the graphics card
+  readonly property int sheetPad: Math.ceil(sheetW * 0.12) + 12
   Canvas {
     id: sheet
-    anchors.fill: parent
-    visible: root.fold < 0.02
-    opacity: root.shown
+    x: root.sheetX - root.sheetPad
+    y: root.sheetY - root.sheetPad
+    width: root.sheetW + root.sheetPad * 2
+    height: root.sheetH + root.sheetPad * 2
+    // it stays over the folding dart for a moment, so the airmail sheet
+    // turns into the plane rather than swapping for it
+    z: 1
+    visible: opacity > 0.01
+    opacity: root.shown * Math.max(0, 1 - root.fold / 0.16)
     scale: 0.97 + 0.03 * root.shown
     renderStrategy: Canvas.Cooperative
     onPaint: {
       var ctx = getContext("2d")
       ctx.clearRect(0, 0, width, height)
-      Flight.paintSheet(ctx, root.sheetX, root.sheetY, root.sheetW, root.sheetH, root.paperName, "compose", 0)
+      Flight.paintSheet(ctx, root.sheetPad, root.sheetPad, root.sheetW, root.sheetH, root.paperName, "compose", 0)
     }
     Connections {
       target: root
       function onPaperNameChanged() { sheet.requestPaint() }
       function onSheetHChanged() { sheet.requestPaint() }
-      function onWidthChanged() { sheet.requestPaint() }
     }
   }
 
   // the sheet as it folds; the same model the flying plane is drawn from
+  // a square around the sheet's middle is all the folding ever needs
   Canvas {
     id: plane
-    anchors.fill: parent
+    width: Math.ceil(root.sheetH * 1.5)
+    height: width
+    x: Math.round(root.width / 2 - width / 2)
+    y: Math.round(root.sheetY + root.sheetH / 2 - height / 2)
     visible: root.fold >= 0.02
     renderStrategy: Canvas.Cooperative
     onPaint: {
@@ -167,7 +166,7 @@ Item {
       var L = flatL + (root.planeL - flatL) * Flight.smooth(root.fold)
       var cy = (root.sheetY + root.sheetH / 2) + (root.planeY() - (root.sheetY + root.sheetH / 2)) * root.fold
       var pose = { dir: 1, pitch: 0.08 + 0.04 * Math.sin(root.hover), yaw: 0.05 * Math.sin(root.hover * 0.7), roll: 0.06 * Math.sin(root.hover * 1.3), depth: 1 }
-      Flight.paintPlane(ctx, root.width / 2, cy, L, pose, root.paperName, root.fold)
+      Flight.paintPlane(ctx, root.width / 2 - x, cy - y, L, pose, root.paperName, root.fold)
     }
   }
 
@@ -179,9 +178,10 @@ Item {
     y: root.sheetY + root.sheetH * 0.07
     width: root.sheetW * 0.82
     height: root.sheetH * 0.86
-    opacity: root.shown * Math.max(0, 1 - root.fold * 6)
+    z: 2
+    opacity: root.shown * Math.max(0, 1 - root.fold * 3.5)
     visible: opacity > 0.01
-    scale: sheet.scale
+    scale: sheet.scale * (1 - 0.12 * Math.min(1, root.fold * 3.5))
 
     // ---- writing
     Item {
@@ -324,6 +324,9 @@ Item {
         anchors.bottom: parent.bottom
         width: parent.width
         spacing: 10
+        // the controls step aside first; the letter and its stamp go with the paper
+        opacity: root.folding ? 0 : 1
+        Behavior on opacity { NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
 
         Text {
           width: parent.width

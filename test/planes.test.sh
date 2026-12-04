@@ -9,7 +9,7 @@ python3 "$here/test/mockgithub.py" "$tmp/port" & mock=$!
 trap 'kill $mock 2>/dev/null; rm -rf "$tmp"' EXIT
 for _ in $(seq 50); do [[ -s "$tmp/port" ]] && break; sleep 0.1; done
 base="http://127.0.0.1:$(cat "$tmp/port")"
-export PAPERPLANES_API="$base" PAPERPLANES_GITHUB="$base" PAPERPLANES_RAW_PREFIX="$base/raw" PAPERPLANES_RELAY="http://127.0.0.1:9"
+export PAPERPLANES_API="$base" PAPERPLANES_GITHUB="$base" PAPERPLANES_RELAY="http://127.0.0.1:9"
 # a stand-in GitHub CLI: signed in only when FAKE_GH holds a token
 mkdir -p "$tmp/bin"
 printf '#!/usr/bin/env bash\n[[ "$1 $2" == "auth token" && -n "${FAKE_GH:-}" ]] && { echo "$FAKE_GH"; exit 0; }\nexit 1\n' > "$tmp/bin/gh"
@@ -79,11 +79,11 @@ ctl _user dave
 [[ "$(as bob who 'a;b')" == nouser ]]
 mallory_key="$(cut -d' ' -f1,2 "$tmp/carol/omarchy/paperplanes/key.pub")"
 forged() { jq -nc --arg u "$1" --arg k "$mallory_key" '{app:"paperplanes", v:2, user:$u, keys:[$k], seen:1}'; }
-# (served from eve's own gist address, so only the owner check can catch it)
-ctl _inject "$(jq -nc --arg c "$(forged eve)" --arg r "$base/raw/eve/{id}/raw/paperplanes.json" '{list_for:"eve", owner:"mallory", content:$c, raw_url:$r}')"
+# (listed under eve's name, so only the owner check can catch it)
+ctl _inject "$(jq -nc --arg c "$(forged eve)" '{list_for:"eve", owner:"mallory", content:$c}')"
 [[ "$(as bob who eve)" == noplanes ]]; ok "a card in a gist someone else owns is rejected"
-ctl _inject "$(jq -nc --arg c "$(forged frank)" --arg r "$base/raw/mallory/{id}/raw/paperplanes.json" '{list_for:"frank", owner:"frank", content:$c, raw_url:$r}')"
-[[ "$(as bob who frank)" == noplanes ]]; ok "a card served from outside the owner's gist address is rejected"
+ctl _inject "$(jq -nc --arg c "$(forged frank)" '{list_for:"frank", owner:"frank", detail_owner:"mallory", content:$c}')"
+[[ "$(as bob who frank)" == noplanes ]]; ok "a card whose gist says another owner when opened is rejected"
 ctl _inject "$(jq -nc --arg c "$(forged alice)" '{list_for:"gina", owner:"gina", content:$c}')"
 [[ "$(as bob who gina)" == noplanes ]]; ok "a card that names someone else is rejected"
 # every other way a card can be wrong: each one is refused outright
@@ -172,6 +172,29 @@ got="$(as alice1 pack alice bob "$tmp/ping.json" | as bob unpack bob)"
 jq -nc --arg r "$(jq -r .id <<<"$got")" '{kind:"pong", ref:$r}' > "$tmp/pong.json"
 got2="$(as bob pack bob alice "$tmp/pong.json" | as alice1 unpack alice)"
 [[ "$(jq -r .event <<<"$got2")" == pong && "$(jq -r .ref <<<"$got2")" == "$(jq -r .id <<<"$got")" ]]; ok "ping and pong"
+
+# ---- the mailbox: a whole plane through GitHub alone (the relay is unreachable)
+listen_out="$tmp/listen.out"
+XDG_STATE_HOME="$tmp/bob" bash "$here/planes" listen bob > "$listen_out" 2>/dev/null & lp=$!
+for _ in $(seq 60); do grep -q '"listening"' "$listen_out" 2>/dev/null && break; sleep 0.2; done
+grep -q '"listening"' "$listen_out"; ok "listening through the card gist alone"
+printf '%s' '{"text":"through github","paper":"kraft","stamp":"heart"}' > "$tmp/m.json"
+t0=$(date +%s%N)
+sent="$(as carol send carol bob "$tmp/m.json")"
+t1=$(date +%s%N)
+[[ "$sent" =~ ^sent\ [0-9a-f]{24}$ ]]; ok "sent with the relay down, in $(( (t1 - t0) / 1000000 )) ms"
+for _ in $(seq 60); do grep -q 'through github' "$listen_out" 2>/dev/null && break; sleep 0.2; done
+got="$(grep '"plane"' "$listen_out" | tail -n 1)"
+[[ "$(jq -r .text <<<"$got")" == "through github" && "$(jq -r .from <<<"$got")" == carol && "$(jq -r .stamp <<<"$got")" == heart ]]
+ok "it arrives through the mailbox, stamp and all"
+for _ in $(seq 30); do [[ "$(curl -fsS "$base/_comments/bob" | jq -r .count)" == 0 ]] && break; sleep 0.2; done
+[[ "$(curl -fsS "$base/_comments/bob" | jq -r .count)" == 0 ]]; ok "and is taken out of the mailbox once it is in"
+as carol send carol bob "$tmp/m.json" >/dev/null
+sleep 6
+[[ "$(grep -c '"plane"' "$listen_out")" == 2 ]]; ok "a second plane arrives too, each once"
+kill $lp 2>/dev/null; wait $lp 2>/dev/null || true
+sleep 0.3
+nope pgrep -f "^bash $here/planes listen bob"; ok "the listener leaves nothing running when stopped"
 
 # ---- signing out
 as alice2 logout > /dev/null

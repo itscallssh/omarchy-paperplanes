@@ -75,17 +75,11 @@ Item {
     if (!svc.send(n, parsed.text, paperName)) { nudge(); return }
     seed = n + ":" + Date.now()
     sending = true
+    // it goes at once; sealing and delivery carry on behind it
+    launch.restart()
   }
   function nudge() { shake = false; shake = true; shakeAnim.restart() }
 
-  Connections {
-    target: root.svc
-    function onSendStateChanged() {
-      if (!root.sending) return
-      if (root.svc.sendState === "sent") launch.restart()
-      else if (root.svc.sendState === "error") { root.sending = false; root.nudge() }
-    }
-  }
   // the strip folds away to the right and the plane goes
   SequentialAnimation {
     id: launch

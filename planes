@@ -6,8 +6,11 @@
 # lists its public half in a public gist of yours called paperplanes.json,
 # your "card". Friends' computers read that card to seal planes to you, to
 # check that a plane really came from you, and to see that you have Paper
-# Planes at all. Sealed planes travel through ntfy.sh, which sees only
-# ciphertext under a topic derived from the recipient's name.
+# Planes at all. Sealed planes travel two ways at once and the first to
+# arrive wins: as a comment on the recipient's card gist, through
+# api.github.com (which stays reachable on filtered networks; the recipient's
+# computer deletes it as soon as it has it), and through ntfy.sh under a topic
+# derived from the recipient's name. Both only ever carry ciphertext.
 #
 #   planes login [--device]    sign in with GitHub; prints JSON line events:
 #                              {"event":"code","code","url","expires"}
@@ -39,7 +42,6 @@ TOKEN_FILE="$STATE/token"
 RELAY="${PAPERPLANES_RELAY:-https://ntfy.sh}"
 API="${PAPERPLANES_API:-https://api.github.com}"
 GITHUB="${PAPERPLANES_GITHUB:-https://github.com}"
-RAW_PREFIX="${PAPERPLANES_RAW_PREFIX:-https://gist.githubusercontent.com}"
 CLIENT_ID="Ov23liYpVGDBTsqfRTVw"
 REPO="https://github.com/itscallssh/omarchy-paperplanes"
 CARD="paperplanes.json"
@@ -49,7 +51,7 @@ MAX_KEYS=8
 VERSION="$(jq -r '.version // "2"' "$HERE/manifest.json" 2>/dev/null || echo 2)"
 # Real GitHub is HTTPS only; the tests' local stand-in is plain HTTP on 127.0.0.1.
 PROTO="=https"
-[[ "$API$GITHUB$RAW_PREFIX" == *http://127.0.0.1:* ]] && PROTO="=http,https"
+[[ "$API$GITHUB" == *http://127.0.0.1:* ]] && PROTO="=http,https"
 CURL=(curl --proto "$PROTO" --proto-redir "$PROTO" --connect-timeout 8)
 
 umask 077
@@ -136,7 +138,7 @@ card_of() {
 }
 
 fetch_card() {   # fetch_card user tmpdir
-  local u="$1" tmp="$2" page=1 raw="" code rc
+  local u="$1" tmp="$2" page=1 id="" code rc
   while (( page <= 3 )); do
     code="$(api GET "$API/users/$u/gists?per_page=100&page=$page" "$tmp/list")" || return 3
     case "$code" in
@@ -145,24 +147,33 @@ fetch_card() {   # fetch_card user tmpdir
       *) limited "$code" "$tmp/list.h" && return 5; return 3 ;;
     esac
     jq -e 'type == "array"' "$tmp/list" >/dev/null 2>&1 || return 3
-    raw="$(jq -r --arg u "$u" --arg p "$(lower "$RAW_PREFIX/$u/")" --arg f "$CARD" '
+    id="$(jq -r --arg u "$u" --arg f "$CARD" '
       (if type == "array" then . else [] end)
-      | map(select(((.owner.login // "") | ascii_downcase) == $u)
-            | (.files[$f]? // empty) | select(type == "object")
-            | (.raw_url // "") | strings
-            | select(ascii_downcase | startswith($p)))
+      | map(select(((.owner.login // "") | ascii_downcase) == $u and (.files[$f]? | type) == "object") | .id)
       | first // empty' "$tmp/list" 2>/dev/null)"
-    [[ -n "$raw" ]] && break
+    [[ -n "$id" ]] && break
     (( $(jq 'if type == "array" then length else 0 end' "$tmp/list" 2>/dev/null || echo 0) < 100 )) && break
     page=$(( page + 1 ))
   done
-  [[ -n "$raw" && "$raw" =~ ^[A-Za-z0-9:/._%~-]+$ && "$raw" != *..* ]] || return 10
-  "${CURL[@]}" -fsS --max-time 15 --max-filesize 65536 -o "$tmp/card" "$raw" 2>/dev/null || return 3
+  [[ -n "$id" ]] || return 10
+  [[ "$id" =~ ^[0-9a-f]{20,40}$ ]] || return 10
+  # The card is read through the API itself (never a raw file address), and
+  # the gist must say again that USER owns it.
+  code="$(api GET "$API/gists/$id" "$tmp/gist")" || return 3
+  case "$code" in
+    200) ;;
+    404) return 10 ;;
+    *) limited "$code" "$tmp/gist.h" && return 5; return 3 ;;
+  esac
+  jq -e --arg u "$u" --arg f "$CARD" '((.owner.login // "") | ascii_downcase) == $u and .id != null
+    and (.files[$f] | type) == "object" and (.files[$f].truncated != true) and (.files[$f].content | type) == "string"' \
+    "$tmp/gist" >/dev/null 2>&1 || return 10
+  jq -r --arg f "$CARD" '.files[$f].content' "$tmp/gist" > "$tmp/card" 2>/dev/null || return 10
   # Strict, and closed on anything odd: the right app and version, the owner's
   # own name, 1 to 8 keys, every one a bare ssh-ed25519 key. One bad key
   # rejects the whole card rather than quietly trusting the rest.
   rc=0
-  jq -ce --arg u "$u" --argjson max "$MAX_KEYS" '
+  jq -ce --arg u "$u" --arg gist "$id" --argjson max "$MAX_KEYS" '
     select(type == "object"
       and .app == "paperplanes" and .v == 2
       and (.user | type) == "string" and (.user | ascii_downcase) == $u
@@ -170,7 +181,7 @@ fetch_card() {   # fetch_card user tmpdir
       and all(.keys[]; type == "string" and test("^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$"))
       and ((.seen // 0) | type) == "number")
     | {user, keys: (.keys | reduce .[] as $k ([]; if index([$k]) then . else . + [$k] end)),
-       seen: ((.seen // 0) | floor), version: ((.version // "") | tostring | .[0:16])}' "$tmp/card" 2>/dev/null || rc=10
+       seen: ((.seen // 0) | floor), version: ((.version // "") | tostring | .[0:16]), gist: $gist}' "$tmp/card" 2>/dev/null || rc=10
   return "$rc"
 }
 
@@ -209,8 +220,9 @@ own_gist() {   # own_gist tmpdir me
     page=$(( page + 1 ))
   done
   : > "$tmp/keys"
-  [[ -n "$id" ]] || return 0
+  [[ -n "$id" ]] || { rm -f "$STATE/mailbox"; return 0; }
   [[ "$id" =~ ^[0-9a-f]{20,40}$ ]] || return 3
+  put "$STATE/mailbox" "$id"
   code="$(api GET "$API/gists/$id" "$tmp/gist")" || return 3
   [[ "$code" == 200 ]] || { limited "$code" "$tmp/gist.h" && return 5; return 3; }
   jq -r --arg f "$CARD" '.files[$f].content // "" | (fromjson? // {}) | (.keys // [])[]? | strings' "$tmp/gist" 2>/dev/null \
@@ -241,7 +253,7 @@ publish() {   # publish [remove]
       code="$(api DELETE "$API/gists/$id" "$tmp/resp")" || { rm -rf "$tmp"; return 3; }
       [[ "$code" == 204 || "$code" == 404 ]] || { rm -rf "$tmp"; return 3; }
     fi
-    rm -f "$STATE/published" "$STATE/cards/$(lower "$me").json"
+    rm -f "$STATE/published" "$STATE/mailbox" "$STATE/cards/$(lower "$me").json"
     rm -rf "$tmp"; echo "removed"; return 0
   fi
   [[ "$mode" == remove && -z "$id" ]] && { rm -rf "$tmp"; echo "removed"; return 0; }
@@ -261,7 +273,11 @@ publish() {   # publish [remove]
     403|404) limited "$code" "$tmp/resp.h" && { rm -rf "$tmp"; return 5; }; rm -rf "$tmp"; return 8 ;;   # no gist permission
     *) rm -rf "$tmp"; return 3 ;;
   esac
-  if [[ "$mode" == remove ]]; then rm -f "$STATE/published"; else put "$STATE/published" "$mine"; fi
+  if [[ "$mode" == remove ]]; then rm -f "$STATE/published"; else
+    put "$STATE/published" "$mine"
+    local nid; nid="$(jq -r '.id // ""' "$tmp/resp" 2>/dev/null)"
+    [[ "$nid" =~ ^[0-9a-f]{20,40}$ ]] && put "$STATE/mailbox" "$nid"
+  fi
   rm -f "$STATE/cards/$(lower "$me").json"
   rm -rf "$tmp"
   echo "published"
@@ -545,9 +561,41 @@ unpack() {
   fi
 }
 
+# Two routes, tried at the same moment; the plane is out as soon as either
+# takes it. GitHub's API is the one that gets through filtered networks.
+post_gist() {   # post_gist RECIPIENT SEALED
+  local card rc=0 tries
+  for tries in 1 2; do
+    card="$(card_of "$1" 3600 "$([[ $tries == 2 ]] && echo fresh)")" || return 1
+    local gid; gid="$(jq -r '.gist // ""' <<<"$card")"
+    if [[ ! "$gid" =~ ^[0-9a-f]{20,40}$ ]]; then [[ $tries == 1 ]] && continue; return 1; fi
+    local tmp code; tmp="$(mktemp -d)"
+    jq -n --rawfile s <(printf 'PP1:%s' "$2") '{body: $s}' > "$tmp/body"
+    code="$(api POST "$API/gists/$gid/comments" "$tmp/resp" "$tmp/body")" || { rm -rf "$tmp"; return 1; }
+    rm -rf "$tmp"
+    [[ "$code" == 201 ]] && return 0
+    [[ "$code" == 404 || "$code" == 422 ]] || return 1   # card moved: look once more
+  done
+  return 1
+}
+post_relay() {   # post_relay RECIPIENT SEALED
+  [[ "$RELAY" == off ]] && return 1
+  curl -fsS --connect-timeout 5 --max-time 12 --retry 1 --retry-delay 1 -X POST -H "Content-Type: text/plain" \
+    --data-binary @<(printf 'PP1:%s' "$2") "$RELAY/$(topic "$1")" >/dev/null 2>&1
+}
 post() {   # post RECIPIENT SEALED
-  curl -fsS --connect-timeout 8 --max-time 20 --retry 2 --retry-delay 1 --retry-connrefused -X POST -H "Content-Type: text/plain" \
-    --data-binary @<(printf 'PP1:%s' "$2") "$RELAY/$(topic "$1")" >/dev/null 2>&1 || die "offline" 3
+  local left=() who rc
+  post_gist "$1" "$2" </dev/null >/dev/null 2>&1 & left+=($!)
+  post_relay "$1" "$2" </dev/null >/dev/null 2>&1 & left+=($!)
+  while (( ${#left[@]} )); do
+    who=""; wait -n -p who "${left[@]}"; rc=$?
+    # the other route carries on by itself; it can only make a duplicate,
+    # which the recipient drops
+    (( rc == 0 )) && { disown -a 2>/dev/null; return 0; }
+    [[ -n "$who" ]] || break
+    local next=(); for x in "${left[@]}"; do [[ "$x" != "$who" ]] && next+=("$x"); done; left=("${next[@]}")
+  done
+  die "offline" 3
 }
 
 cmd_send() {
@@ -671,25 +719,19 @@ cmd_bind() {
   echo "bound"
 }
 
-cmd_listen() {
-  need jq age ssh-keygen curl gzip base64
-  local me="$1"
-  valid_user "$me" || die "baduser" 2
-  [[ -s "$KEY" ]] || make_key >/dev/null
-  local t; t="$(topic "$me")"
-  local wait=2
+# Planes come in by both routes; each one writes what it hears to a single
+# reader, which opens them one at a time (so the same plane arriving twice
+# is still shown once).
+listen_relay() {   # listen_relay ME
+  [[ "$RELAY" == off ]] && return 0
+  local t; t="$(topic "$1")"; local wait=2
   while :; do
-    # the card says when you were last around; keep it no older than a day
-    if ! card_fresh && (( $(age_of "$STATE/.republish") > 3600 )); then
-      touch "$STATE/.republish"; ( publish >/dev/null 2>&1 & )
-    fi
     local since; since="$(head -n 1 "$STATE/since" 2>/dev/null || true)"
     [[ "$since" =~ ^[A-Za-z0-9]{6,32}$ ]] || since="12h"
-    echo '{"event":"listening"}'
     while IFS= read -r line; do
-      wait=2
       [[ ${#line} -lt 200000 ]] || continue
       local ev; ev="$(printf '%s' "$line" | jq -r '.event // ""' 2>/dev/null)"
+      [[ "$ev" == open ]] && { wait=2; echo "UP relay"; continue; }
       [[ "$ev" == "message" ]] || continue
       local id msg url
       id="$(printf '%s' "$line" | jq -r '.id // ""')"
@@ -700,18 +742,91 @@ cmd_listen() {
         # long planes arrive as an attachment on the same relay
         msg="$(curl -fsS --connect-timeout 8 --max-time 15 --max-filesize 65536 "$url" 2>/dev/null | head -c 65536)"
       fi
-      [[ "$msg" == PP1:* ]] || continue
-      local note; note="$(unpack "$me" "${msg#PP1:}")" || continue
-      [[ -n "$note" ]] || continue
-      # answer a knock only while it's fresh, not when catching up on old ones
-      if [[ "$(jq -r .event <<<"$note")" == ping ]] && (( $(date +%s) - $(jq -r '.ts // 0' <<<"$note") < 120 )); then
-        ( pong "$me" "$(jq -r .from <<<"$note")" "$(jq -r .id <<<"$note")" >/dev/null 2>&1 & )
-      fi
-      printf '%s\n' "$note"
+      [[ "$msg" == PP1:* && "$msg" != *$'\n'* ]] && printf '%s\n' "$msg"
     done < <(curl -sN --connect-timeout 10 --max-time 3600 "$RELAY/$t/json?since=$since" 2>/dev/null)
-    echo '{"event":"offline"}'
+    echo "DOWN relay"
     sleep "$wait"
     wait=$(( wait < 60 ? wait * 2 : 60 ))
+  done
+}
+
+# The mailbox is the comments on your own card gist. Asking "anything new?"
+# with the last answer's ETag costs nothing when nothing changed, so it is
+# asked every few seconds.
+listen_gist() {   # listen_gist ME
+  local me="$1" tmp wait=4 etag="" gid="" seen=" "
+  tmp="$(mktemp -d)"
+  while :; do
+    if ! card_fresh && (( $(age_of "$STATE/.republish") > 3600 )); then
+      touch "$STATE/.republish"; publish >/dev/null 2>&1
+    fi
+    gid="$(head -n 1 "$STATE/mailbox" 2>/dev/null || true)"
+    if [[ ! "$gid" =~ ^[0-9a-f]{20,40}$ ]]; then
+      own_gist "$tmp" "$me" >/dev/null 2>&1
+      gid="$(head -n 1 "$STATE/mailbox" 2>/dev/null || true)"
+      [[ "$gid" =~ ^[0-9a-f]{20,40}$ ]] || { echo "DOWN gist"; touch -d '-2 hours' "$STATE/.republish" 2>/dev/null; sleep 20; continue; }
+      etag=""
+    fi
+    local code tok; tok="$(token)"
+    [[ -n "$tok" ]] || { echo "DOWN gist"; sleep 30; continue; }
+    code="$("${CURL[@]}" -sS --max-time 20 -o "$tmp/c" -D "$tmp/c.h" -w '%{http_code}' \
+      -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" -H "User-Agent: paperplanes/$VERSION" \
+      -H @<(printf 'Authorization: Bearer %s\n' "$tok"; [[ -n "$etag" ]] && printf 'If-None-Match: %s\n' "$etag") \
+      "$API/gists/$gid/comments?per_page=100" 2>/dev/null)" || code=000
+    case "$code" in
+      304) echo "UP gist"; wait=4 ;;
+      200)
+        echo "UP gist"; wait=4
+        etag="$(header "$tmp/c.h" etag)"
+        [[ "$etag" =~ ^[[:print:]]{1,200}$ ]] || etag=""
+        jq -r '.[]? | select(type == "object") | select((.id | type) == "number") | select((.body // "" | type) == "string")
+               | select(.body | startswith("PP1:")) | "\(.id) \(.body)"' "$tmp/c" 2>/dev/null \
+        | while IFS=' ' read -r cid body; do
+            [[ "$cid" =~ ^[0-9]{1,20}$ ]] || continue
+            if [[ "$seen" != *" $cid "* ]]; then
+              [[ ${#body} -lt 65536 && "$body" =~ ^PP1:[A-Za-z0-9+/=]+$ ]] && printf '%s\n' "$body"
+            fi
+            ( api DELETE "$API/gists/$gid/comments/$cid" "$tmp/d$cid" >/dev/null 2>&1; rm -f "$tmp/d$cid" "$tmp/d$cid.h" ) &
+          done
+        # ids just handed over, so a poll before the delete lands skips them
+        seen=" $(jq -r '[.[]?.id | numbers] | map(tostring) | join(" ")' "$tmp/c" 2>/dev/null) "
+        ;;
+      404) rm -f "$STATE/mailbox"; touch -d '-2 hours' "$STATE/.republish" 2>/dev/null; rm -f "$STATE/published"; continue ;;
+      401) echo "DOWN gist"; wait=60 ;;
+      *) echo "DOWN gist"; limited "$code" "$tmp/c.h" && wait=60; wait=$(( wait < 30 ? wait * 2 : 30 )) ;;
+    esac
+    sleep "$wait"
+  done
+}
+
+cmd_listen() {
+  need jq age ssh-keygen curl gzip base64
+  local me="$1"
+  valid_user "$me" || die "baduser" 2
+  [[ -s "$KEY" ]] || make_key >/dev/null
+  local dir; dir="$(mktemp -d)"; mkfifo "$dir/in"
+  listen_gist "$me" > "$dir/in" 2>/dev/null & local g=$!
+  listen_relay "$me" > "$dir/in" 2>/dev/null & local r=$!
+  trap 'kill $g $r 2>/dev/null; pkill -P $g 2>/dev/null; pkill -P $r 2>/dev/null; rm -rf "$dir"; exit 0' EXIT TERM INT HUP
+  local up_g=0 up_r=0 said=""
+  exec 3< "$dir/in"
+  while IFS= read -r line <&3; do
+    case "$line" in
+      "UP gist") up_g=1 ;; "DOWN gist") up_g=0 ;;
+      "UP relay") up_r=1 ;; "DOWN relay") up_r=0 ;;
+      PP1:*)
+        local note; note="$(unpack "$me" "${line#PP1:}")" || continue
+        [[ -n "$note" ]] || continue
+        # answer a knock only while it's fresh, not when catching up on old ones
+        if [[ "$(jq -r .event <<<"$note")" == ping ]] && (( $(date +%s) - $(jq -r '.ts // 0' <<<"$note") < 120 )); then
+          ( pong "$me" "$(jq -r .from <<<"$note")" "$(jq -r .id <<<"$note")" </dev/null >/dev/null 2>&1 & )
+        fi
+        printf '%s\n' "$note"
+        continue ;;
+      *) continue ;;
+    esac
+    local now="offline"; (( up_g || up_r )) && now="listening"
+    [[ "$now" != "$said" ]] && { printf '{"event":"%s"}\n' "$now"; said="$now"; }
   done
 }
 

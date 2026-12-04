@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # A tiny stand-in for the parts of GitHub Paper Planes talks to: the device
-# sign-in, /user, gists, raw gist files. For test/planes.test.sh only.
+# sign-in, /user, gists and their comments (the mailbox). For test/planes.test.sh only.
 # Usage: mockgithub.py PORTFILE   (writes the port it listens on)
 import json, sys, threading, secrets, re
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -12,6 +12,7 @@ users = set()          # lowercase logins that exist
 tokens = {}            # token -> {"user": login, "scopes": "gist"}
 gists = {}             # id -> {"owner", "list_for", "files": {name: content}, "public", "raw_url"?}
 devices = {}           # device_code -> polls
+next_comment = [1000]
 next_login = ["alice"]
 limit = [False]        # answer every API call with GitHub's rate-limit 403 # who approves the next device sign-in ("!denied", "!expired", "!slow")
 
@@ -39,10 +40,11 @@ class H(BaseHTTPRequestHandler):
     def gist_json(self, gid, g, content=False):
         files = {}
         for name, c in g["files"].items():
-            f = {"filename": name, "raw_url": g.get("raw_url") or "%s/raw/%s/%s/raw/%s" % (self.base(), g["owner"], gid, name)}
-            if content: f["content"] = c
+            f = {"filename": name, "raw_url": "%s/raw/%s/%s/raw/%s" % (self.base(), g["owner"], gid, name)}
+            if content: f["content"] = c; f["truncated"] = False
             files[name] = f
-        return {"id": gid, "public": g["public"], "owner": {"login": g["owner"]}, "files": files}
+        owner = g.get("detail_owner", g["owner"]) if content else g["owner"]
+        return {"id": gid, "public": g["public"], "owner": {"login": owner}, "files": files}
 
     def do_GET(self):
         u = urlparse(self.path); p = u.path
@@ -58,6 +60,14 @@ class H(BaseHTTPRequestHandler):
                 if not t: return self.send(401, {"message": "Requires authentication"})
                 mine = [self.gist_json(i, g) for i, g in gists.items() if g["owner"].lower() == t["user"].lower()]
                 return self.send(200, mine)
+            m = re.match(r"^/gists/([0-9a-f]+)/comments$", p)
+            if m:
+                g = gists.get(m.group(1))
+                if not g: return self.send(404, {"message": "Not Found"})
+                cs = g.setdefault("comments", [])
+                tag = '"%s"' % ",".join(str(c["id"]) for c in cs)
+                if self.headers.get("If-None-Match") == tag: return self.send(304, b"", {"ETag": tag})
+                return self.send(200, [{"id": c["id"], "user": {"login": c["user"]}, "body": c["body"]} for c in cs], {"ETag": tag})
             m = re.match(r"^/gists/([0-9a-f]+)$", p)
             if m:
                 g = gists.get(m.group(1))
@@ -74,6 +84,10 @@ class H(BaseHTTPRequestHandler):
                 g = gists.get(m.group(2))
                 if not g or m.group(3) not in g["files"]: return self.send(404, b"404")
                 return self.send(200, g["files"][m.group(3)].encode())
+            m = re.match(r"^/_comments/([^/]+)$", p)
+            if m:
+                n = sum(len(g.get("comments", [])) for g in gists.values() if g["owner"].lower() == m.group(1).lower())
+                return self.send(200, {"count": n})
             m = re.match(r"^/_count/([^/]+)$", p)
             if m:
                 n = sum(1 for g in gists.values() if g["owner"].lower() == m.group(1).lower() and "paperplanes.json" in g["files"])
@@ -107,6 +121,16 @@ class H(BaseHTTPRequestHandler):
                 tokens[t] = {"user": who, "scopes": "gist"}
                 users.add(who.lower())
                 return self.send(200, {"access_token": t, "token_type": "bearer", "scope": "gist"})
+            m = re.match(r"^/gists/([0-9a-f]+)/comments$", p)
+            if m:
+                t = self.who(); g = gists.get(m.group(1))
+                if not t: return self.send(401, {"message": "Requires authentication"})
+                if not g: return self.send(404, {"message": "Not Found"})
+                body = json.loads(raw).get("body", "")
+                if not body or len(body) > 65536: return self.send(422, {"message": "Validation Failed"})
+                cid = next_comment[0]; next_comment[0] += 1
+                g.setdefault("comments", []).append({"id": cid, "user": t["user"], "body": body})
+                return self.send(201, {"id": cid, "body": body})
             if p == "/gists":
                 t = self.who()
                 if not t or "gist" not in t["scopes"].split(", "): return self.send(404 if t else 401, {"message": "Not Found"})
@@ -124,7 +148,7 @@ class H(BaseHTTPRequestHandler):
             if p == "/_inject":
                 b = json.loads(raw); gid = secrets.token_hex(16)
                 gists[gid] = {"owner": b["owner"], "list_for": b["list_for"], "public": True, "files": {"paperplanes.json": b["content"]}}
-                if b.get("raw_url"): gists[gid]["raw_url"] = b["raw_url"].replace("{id}", gid)
+                if b.get("detail_owner"): gists[gid]["detail_owner"] = b["detail_owner"]
                 users.add(b["list_for"].lower())
                 return self.send(200, {"id": gid})
         self.send(404, {"message": "Not Found"})
@@ -140,7 +164,19 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, self.gist_json(m.group(1), g, True))
 
     def do_DELETE(self):
-        m = re.match(r"^/gists/([0-9a-f]+)$", urlparse(self.path).path)
+        path = urlparse(self.path).path
+        mc = re.match(r"^/gists/([0-9a-f]+)/comments/([0-9]+)$", path)
+        if mc:
+            with lock:
+                t = self.who(); g = gists.get(mc.group(1))
+                if not t: return self.send(401, {"message": "Requires authentication"})
+                cs = (g or {}).get("comments", [])
+                c = next((c for c in cs if c["id"] == int(mc.group(2))), None)
+                if not g or not c: return self.send(404, {"message": "Not Found"})
+                if t["user"].lower() not in (g["owner"].lower(), c["user"].lower()): return self.send(404, {"message": "Not Found"})
+                cs.remove(c)
+                self.send_response(204); self.end_headers(); return
+        m = re.match(r"^/gists/([0-9a-f]+)$", path)
         with lock:
             t = self.who(); g = gists.get(m.group(1)) if m else None
             if not t: return self.send(401, {"message": "Requires authentication"})
