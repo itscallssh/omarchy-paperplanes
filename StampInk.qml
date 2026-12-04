@@ -21,7 +21,9 @@ Item {
   readonly property var bx: Ink.box(name, size)
   width: bx.w
   height: bx.h
-  visible: Ink.valid(name) && mark.opacity > 0.01
+  // kept visible while it has a stamp: a hidden Canvas drops its paint, and
+  // the mark is often painted just before it fades in
+  visible: Ink.valid(name)
   rotation: Ink.tilt(name, seed)
 
   function strike() {
@@ -43,9 +45,14 @@ Item {
     id: mark
     anchors.fill: parent
     renderStrategy: Canvas.Cooperative
+    onVisibleChanged: if (visible) Qt.callLater(requestPaint)
+    onWidthChanged: Qt.callLater(requestPaint)
+    onHeightChanged: Qt.callLater(requestPaint)
+    onAvailableChanged: if (available) Qt.callLater(requestPaint)
     onPaint: {
       var ctx = getContext("2d")
       ctx.clearRect(0, 0, width, height)
+      if (width < 2 || height < 2 || !Ink.valid(root.name)) return
       Ink.paint(ctx, width / 2, height / 2, root.size, root.name, { seed: root.seed, paper: root.paperName, word: root.word, family: root.family })
     }
   }

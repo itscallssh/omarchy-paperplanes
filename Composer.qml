@@ -137,9 +137,15 @@ Item {
     opacity: root.shown * Math.max(0, 1 - root.fold / 0.16)
     scale: 0.97 + 0.03 * root.shown
     renderStrategy: Canvas.Cooperative
+    // a hidden or sizeless Canvas drops its paint, so ask again as it settles
+    onVisibleChanged: if (visible) Qt.callLater(requestPaint)
+    onWidthChanged: Qt.callLater(requestPaint)
+    onHeightChanged: Qt.callLater(requestPaint)
+    onAvailableChanged: if (available) Qt.callLater(requestPaint)
     onPaint: {
       var ctx = getContext("2d")
       ctx.clearRect(0, 0, width, height)
+      if (width < 2 || height < 2) return
       Flight.paintSheet(ctx, root.sheetPad, root.sheetPad, root.sheetW, root.sheetH, root.paperName, "compose", 0)
     }
     Connections {

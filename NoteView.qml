@@ -87,7 +87,12 @@ Item {
     if (t > 0.9 && !stamped && !closing && stampName) { stamped = true; stampMark.strike() }
     if (t < 0.5) stamped = false
   }
-  onShownPlaneChanged: if (shownPlane) sheetCanvas.requestPaint()
+  // a Canvas skips paints while it is hidden or has no size, so the sheet is
+  // repainted whenever any of those settle, and again as it starts to show
+  function paintSheetLater() { Qt.callLater(function () { sheetCanvas.requestPaint() }) }
+  onShownPlaneChanged: if (shownPlane) paintSheetLater()
+  onSheetWChanged: paintSheetLater()
+  onSheetHChanged: paintSheetLater()
 
   Rectangle {
     anchors.fill: parent
@@ -139,13 +144,20 @@ Item {
     height: root.sheetH + root.sheetPad * 2
     rotation: root.away * 14
     opacity: Math.min(1, Math.max(0, (root.t - 0.9) / 0.085)) * (1 - root.away)
-    visible: opacity > 0.01 && !!root.shownPlane
+    visible: !!root.shownPlane
     renderStrategy: Canvas.Cooperative
+    property string paintedFor: ""
+    onVisibleChanged: if (visible) root.paintSheetLater()
+    onWidthChanged: root.paintSheetLater()
+    onHeightChanged: root.paintSheetLater()
+    onAvailableChanged: if (available) root.paintSheetLater()
+    onOpacityChanged: if (opacity > 0 && paintedFor !== (root.shownPlane ? root.shownPlane.id + ":" + width : "")) root.paintSheetLater()
     onPaint: {
       var ctx = getContext("2d")
       ctx.clearRect(0, 0, width, height)
       var p = root.shownPlane
-      if (!p) return
+      if (!p || width < 2 || height < 2) return
+      paintedFor = p.id + ":" + width
       Flight.paintSheet(ctx, root.sheetPad, root.sheetPad, root.sheetW, root.sheetH, p.paper, p.id, 1)
     }
   }
