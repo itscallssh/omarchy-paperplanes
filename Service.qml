@@ -799,14 +799,18 @@ Item {
   PanelWindow {
     id: skyWindow
     screen: root.targetScreen
-    visible: !!root.flying || skyScene.throwing
+    // every overlay stays mapped and simply passes clicks through while it
+    // is idle: making a new full-screen surface on demand cost Hyprland and
+    // the GPU a few seconds before the first frame showed
+    visible: true
     color: "transparent"
     anchors { top: true; bottom: true; left: true; right: true }
     exclusionMode: ExclusionMode.Ignore
     WlrLayershell.namespace: "omarchy-paperplanes-sky"
     WlrLayershell.layer: WlrLayer.Overlay
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-    mask: Region {}
+    mask: noInput
+    Region { id: noInput }
 
     Sky {
       id: skyScene
@@ -854,13 +858,15 @@ Item {
   PanelWindow {
     id: composerWindow
     screen: root.targetScreen
-    visible: root.composerOpen
+    visible: true
     color: "transparent"
+    mask: root.composerOpen || composer.folding ? composerFull : noInput
+    Region { id: composerFull; item: composer }
     anchors { top: true; bottom: true; left: true; right: true }
     exclusionMode: ExclusionMode.Ignore
     WlrLayershell.namespace: "omarchy-paperplanes-compose"
     WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: composer.folding ? WlrKeyboardFocus.None : WlrKeyboardFocus.Exclusive
+    WlrLayershell.keyboardFocus: root.composerOpen && !composer.folding ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
 
     Composer {
       id: composer
@@ -876,8 +882,10 @@ Item {
   PanelWindow {
     id: quickWindow
     screen: root.targetScreen
-    visible: root.quickOpen
+    visible: true
     color: "transparent"
+    mask: root.quickOpen ? quickFull : noInput
+    Region { id: quickFull; item: quickThrow }
     anchors { top: true; bottom: true; left: true; right: true }
     exclusionMode: ExclusionMode.Ignore
     WlrLayershell.namespace: "omarchy-paperplanes-quick"
@@ -899,13 +907,15 @@ Item {
   PanelWindow {
     id: noteWindow
     screen: root.targetScreen
-    visible: !!root.openNote || !!noteView.shownPlane
+    visible: true
     color: "transparent"
+    mask: root.openNote || noteView.shownPlane ? noteFull : noInput
+    Region { id: noteFull; item: noteView }
     anchors { top: true; bottom: true; left: true; right: true }
     exclusionMode: ExclusionMode.Ignore
     WlrLayershell.namespace: "omarchy-paperplanes-note"
     WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: WlrKeyboardFocus.OnDemand
+    WlrLayershell.keyboardFocus: root.openNote || noteView.shownPlane ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None
 
     NoteView {
       id: noteView

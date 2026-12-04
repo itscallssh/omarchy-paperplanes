@@ -48,16 +48,16 @@ Item {
 
   SequentialAnimation {
     id: openUp
-    NumberAnimation { target: root; property: "t"; from: 0; to: 1; duration: Style.duration(720); easing.type: Easing.OutCubic }
+    NumberAnimation { target: root; property: "t"; from: 0; to: 1; duration: Style.duration(480); easing.type: Easing.OutCubic }
   }
   SequentialAnimation {
     id: foldBack
-    NumberAnimation { target: root; property: "t"; to: 0; duration: Style.duration(620); easing.type: Easing.InOutCubic }
+    NumberAnimation { target: root; property: "t"; to: 0; duration: Style.duration(440); easing.type: Easing.InOutCubic }
     ScriptAction { script: root.finish() }
   }
   SequentialAnimation {
     id: drift
-    NumberAnimation { target: root; property: "away"; from: 0; to: 1; duration: Style.duration(650); easing.type: Easing.OutCubic }
+    NumberAnimation { target: root; property: "away"; from: 0; to: 1; duration: Style.duration(480); easing.type: Easing.OutCubic }
     ScriptAction { script: { var id = root.shownPlane.id; root.closing = false; root.shownPlane = null; root.letGo(id) } }
   }
 
