@@ -45,8 +45,15 @@ Item {
       fold = 0; folding = false; shown = 0; showIn.restart()
       toField.text = svc && svc.composerTo ? svc.composerTo : ""
       Qt.callLater(root.focusFirst)
+    } else {
+      // the window stays mapped, so the sheet has to take itself away
+      showIn.stop()
+      showOut.restart()
     }
   }
+  // nothing is drawn while it's closed
+  visible: active || folding || shown > 0
+  NumberAnimation { id: showOut; target: root; property: "shown"; to: 0; duration: Style.duration(160); easing.type: Easing.OutCubic }
   function focusFirst() {
     if (!ready) setupPage.forceActiveFocus()
     else (toField.text ? body : toField).forceActiveFocus()

@@ -49,8 +49,17 @@ Item {
       shown = 0; showIn.restart()
       if (svc) svc.suggest("")
       Qt.callLater(function() { input.forceActiveFocus() })
+    } else {
+      // the window stays mapped, so the strip has to take itself away
+      showIn.stop()
+      input.focus = false
+      if (launchT >= 1) shown = 0
+      else showOut.restart()
     }
   }
+  // nothing is drawn while it's closed
+  visible: active || shown > 0
+  NumberAnimation { id: showOut; target: root; property: "shown"; to: 0; duration: Style.duration(160); easing.type: Easing.OutCubic }
   // the keyboard can arrive after the strip has opened
   readonly property bool windowActive: Window.active
   onWindowActiveChanged: if (windowActive && active) input.forceActiveFocus()
