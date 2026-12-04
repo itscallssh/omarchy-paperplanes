@@ -26,6 +26,7 @@ Item {
   property real shown: 0
   property string who: ""
   property bool confirmForget: false
+  property bool confirmSignOut: false
 
   // people: conversations first, then friends you haven't written with yet
   readonly property var people: {
@@ -45,6 +46,7 @@ Item {
     if (active) {
       who = svc ? svc.lettersWho : ""
       confirmForget = false
+      confirmSignOut = false
       reply.text = ""
       showOut.stop()
       shown = 0; showIn.restart()
@@ -133,12 +135,72 @@ Item {
         font.pixelSize: Style.font.body + 4
         font.bold: true
       }
+      // you: who this computer is signed in as, GitHub's page for that
+      // sign-in (with its Revoke button), and signing out
+      Column {
+        id: account
+        anchors.left: parent.left; anchors.leftMargin: 18
+        anchors.right: parent.right; anchors.rightMargin: 14
+        anchors.bottom: parent.bottom; anchors.bottomMargin: 14
+        spacing: 8
+        visible: !!root.svc && root.svc.user !== ""
+        Rectangle { width: parent.width; height: 1; color: root.a(root.fg, 0.1) }
+        Row {
+          spacing: 8
+          Face { anchors.verticalCenter: parent.verticalCenter; name: root.svc ? root.svc.user : ""; size: 22; ink: root.fg }
+          Text {
+            anchors.verticalCenter: parent.verticalCenter
+            width: account.width - 30
+            textFormat: Text.PlainText
+            elide: Text.ElideRight
+            text: root.svc ? "@" + root.svc.user : ""
+            color: root.a(root.fg, 0.8)
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption + 1
+            font.bold: true
+          }
+        }
+        Text {
+          width: parent.width
+          wrapMode: Text.Wrap
+          textFormat: Text.PlainText
+          text: root.t(root.svc && root.svc.authVia === "gh" ? "account.viaGh" : "account.viaDevice")
+          color: root.a(root.fg, 0.5)
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+          lineHeight: 1.2
+        }
+        Flow {
+          width: parent.width
+          spacing: 6
+          Pill {
+            label: root.t("account.access")
+            fg: root.fg; accent: root.accent; bg: root.bg
+            onClicked: root.svc.openAccess()
+          }
+          Pill {
+            label: root.t("account.safety")
+            fg: root.fg; accent: root.accent; bg: root.bg
+            onClicked: root.svc.openSafety()
+          }
+          Pill {
+            label: root.confirmSignOut ? root.t("account.signOutSure") : root.t("account.signOut")
+            danger: root.confirmSignOut
+            fg: root.fg; accent: root.accent; bg: root.bg
+            onClicked: {
+              if (!root.confirmSignOut) { root.confirmSignOut = true; return }
+              root.confirmSignOut = false
+              root.svc.logout()
+            }
+          }
+        }
+      }
       ListView {
         id: peopleList
         anchors.top: title.bottom
         anchors.topMargin: 10
-        anchors.bottom: parent.bottom
-        anchors.bottomMargin: 8
+        anchors.bottom: account.top
+        anchors.bottomMargin: 6
         x: 8
         width: parent.width - 16
         clip: true

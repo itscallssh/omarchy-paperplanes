@@ -497,7 +497,7 @@ cmd_status() {
       *) emit --arg u "$me" '{state: "offline", user: $u}'; return 0 ;;
     esac
   fi
-  emit --arg u "$me" '{state: "linked", user: $u}'
+  emit --arg u "$me" --arg via "$(jq -r '.via // "device"' "$AUTH" 2>/dev/null)" '{state: "linked", user: $u, via: (if $via == "gh" then "gh" else "device" end)}'
 }
 
 # ---------------------------------------------------------------- planes

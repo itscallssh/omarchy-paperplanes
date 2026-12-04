@@ -128,6 +128,17 @@ Item {
     copyProc.running = true
     codeCopied = true
   }
+  // how this computer is signed in: "device" (Paper Planes' own gist-only
+  // sign-in) or "gh" (the GitHub CLI's, borrowed)
+  property string authVia: "device"
+  readonly property string repoUrl: "https://github.com/itscallssh/omarchy-paperplanes"
+  readonly property string safetyUrl: repoUrl + "#is-it-safe-check-it-yourself-in-two-minutes"
+  // GitHub's page for this sign-in, with its Revoke button
+  function openAccess() {
+    Qt.openUrlExternally(authVia === "gh" ? "https://github.com/settings/applications"
+                                          : "https://github.com/settings/connections/applications/Ov23liYpVGDBTsqfRTVw")
+  }
+  function openSafety() { Qt.openUrlExternally(safetyUrl) }
   function logout() {
     if (logoutProc.running) return
     cancelLogin()
@@ -211,6 +222,7 @@ Item {
       }
       if ((o.state === "linked" || o.state === "offline") && root.validName(o.user)) {
         root.user = o.user
+        if (o.via === "gh" || o.via === "device") root.authVia = o.via
         root.migrating = false
         root.signedOutReason = ""
         root.linkState = o.state
@@ -270,6 +282,7 @@ Item {
       root.signedOutReason = ""
       root.linkState = "signedout"
       root.quickOpen = false
+      root.lettersOpen = false
     }
   }
   Process { id: copyProc }

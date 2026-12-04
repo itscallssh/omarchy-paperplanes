@@ -16,7 +16,7 @@
   "error.failed": "هواپیما بلند نشد. دوباره پرتاب کن.",
   "setup.title": "هواپیمای کاغذی",
   "setup.intro": "دوستات هواپیماها رو به نام گیت‌هابت پرتاب می‌کنن. یه بار با گیت‌هاب وارد شو و آماده‌ای.",
-  "setup.privacy": "هواپیمای کاغذی فقط اجازهٔ gist می‌خواد. کلید هواپیمای این کامپیوتر رو توی یه gist عمومی به اسم paperplanes.json می‌ذاره، و دوستات از همین می‌فهمن که هواپیمای کاغذی داری. به مخزن‌ها و کلیدهای SSH تو هیچ‌وقت دست نمی‌زنه.",
+  "setup.privacy": "Paper Planes فقط یک اجازه از گیت‌هاب می‌خواهد: gist. رمزت را روی خود github.com می‌زنی، نه این‌جا. به ریپوها، ایمیل، کلیدهای SSH و تنظیماتت دسترسی ندارد و هر وقت بخواهی از خود گیت‌هاب لغوش می‌کنی. کلیدهای هواپیمایت در یک gist عمومی به اسم paperplanes.json می‌روند؛ دوستانت از همین می‌فهمند Paper Planes داری.",
   "setup.signIn": "ورود با گیت‌هاب",
   "setup.checking": "در حال بررسی گیت‌هاب…",
   "setup.starting": "در حال گرفتن کد ورود از گیت‌هاب…",
@@ -126,5 +126,12 @@
   "letters.state.flying": "در هوا",
   "letters.state.landed": "نشست",
   "letters.state.opened": "باز شد",
-  "letters.state.failed": "نرسید"
+  "letters.state.failed": "نرسید",
+  "setup.safety": "امن است؟",
+  "account.viaDevice": "وارد شده با اجازه‌ی gist فقط.",
+  "account.viaGh": "با ورودِ GitHub CLI، فقط برای gistها.",
+  "account.access": "دسترسی در گیت‌هاب",
+  "account.safety": "امن است؟",
+  "account.signOut": "خروج",
+  "account.signOutSure": "خروج؟ دوباره بزن"
 }

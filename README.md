@@ -36,6 +36,9 @@ The plugin folder and `~/.local/state/omarchy/paperplanes` (your sign-in, your p
 **Your letters are private.**
 Planes are end-to-end encrypted and signed (details under "Trust and safety"). Not GitHub, not the relay, not us: only the person you wrote to can read them. We run no server and collect nothing.
 
+**You can see and cut its access from inside it.**
+Open your letters (middle-click the bar icon, or Ctrl+L in the quick throw). At the bottom you'll see which account it's signed in as, a **GitHub access** button that opens GitHub's own page for this sign-in (with its Revoke button), and **Sign out**.
+
 **Leaving takes one minute.** See "Remove": it deletes your card, your sign-in and every file it made.
 
 If something here doesn't match the code, please open an issue. That's a bug.

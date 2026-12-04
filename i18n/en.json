@@ -16,7 +16,7 @@
   "error.failed": "The plane didn't leave. Try throwing it again.",
   "setup.title": "Paper Planes",
   "setup.intro": "Friends throw planes at your GitHub name. Sign in with GitHub once and you're ready.",
-  "setup.privacy": "Paper Planes only asks for gist permission. It puts this computer's plane key in a public gist called paperplanes.json, which is also how friends see you have Paper Planes. Your repositories and SSH keys are never touched.",
+  "setup.privacy": "Paper Planes asks GitHub for one permission: gists. You type your password on github.com, never here. It can't see your repositories, email, SSH keys or settings, and you can revoke it on GitHub any time. Your plane keys go in a public gist called paperplanes.json, which is how friends see you have Paper Planes.",
   "setup.signIn": "Sign in with GitHub",
   "setup.checking": "Checking GitHub…",
   "setup.starting": "Asking GitHub for a sign-in code…",
@@ -130,5 +130,12 @@
   "letters.state.flying": "in the air",
   "letters.state.landed": "landed",
   "letters.state.opened": "opened",
-  "letters.state.failed": "couldn't be delivered"
+  "letters.state.failed": "couldn't be delivered",
+  "setup.safety": "Is it safe?",
+  "account.viaDevice": "Signed in with gist permission only.",
+  "account.viaGh": "Using your GitHub CLI sign-in, for gists only.",
+  "account.access": "GitHub access",
+  "account.safety": "Is it safe?",
+  "account.signOut": "Sign out",
+  "account.signOutSure": "Sign out? Press again"
 }

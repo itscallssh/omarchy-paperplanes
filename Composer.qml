@@ -517,10 +517,11 @@ Item {
         else if (a === "copy") s.copyCode()
         else if (a === "cancel") s.cancelLogin()
         else if (a === "install") s.installMissing()
+        else if (a === "safety") s.openSafety()
       }
       readonly property var actions: {
         var st = step
-        if (st === "signin") return [["login", "setup.signIn"]]
+        if (st === "signin") return [["login", "setup.signIn"], ["safety", "setup.safety"]]
         if (st === "starting") return [["cancel", "setup.cancel"]]
         if (st === "code") return [["open", "setup.openAgain"], ["copy", "setup.copyCode"], ["cancel", "setup.cancel"]]
         if (st === "missing") return root.svc && root.svc.installing ? [["retry", "setup.retry"]] : [["install", "setup.install"], ["retry", "setup.retry"]]
