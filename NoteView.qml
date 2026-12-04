@@ -13,6 +13,12 @@ Item {
 
   property var service: null
   property var plane: null
+  // the plane most likely to be opened next (the one under the pointer, else
+  // the newest). Its sheet is painted ahead of time, so a click opens at once
+  property var preloadPlane: null
+  readonly property var sheetPlane: shownPlane || preloadPlane
+  readonly property string sheetKey: sheetPlane ? sheetPlane.id + ":" + sheetPlane.paper + ":" + Math.round(sheetW) : ""
+  onSheetKeyChanged: paintSheetLater()
   property real length: 150
   property real floorY: height - 3
   signal replyRequested(string to)
@@ -26,9 +32,9 @@ Item {
   property bool closing: false
   property string pending: ""        // what to do once it has folded: keep | reply
 
-  readonly property string paperName: shownPlane ? shownPlane.paper : "airmail"
+  readonly property string paperName: sheetPlane ? sheetPlane.paper : "airmail"
   readonly property color ink: Flight.inkFor(paperName)
-  readonly property string stampName: shownPlane && Ink.valid(shownPlane.stamp) ? shownPlane.stamp : ""
+  readonly property string stampName: sheetPlane && Ink.valid(sheetPlane.stamp) ? sheetPlane.stamp : ""
 
   readonly property real sheetH: Math.round(Math.min(640, height * 0.64))
   readonly property real sheetW: Math.round(sheetH * 0.714)
@@ -90,8 +96,6 @@ Item {
   // a Canvas skips paints while it is hidden or has no size, so the sheet is
   // repainted whenever any of those settle, and again as it starts to show
   function paintSheetLater() { Qt.callLater(function () { sheetCanvas.requestPaint() }) }
-  onShownPlaneChanged: if (shownPlane) paintSheetLater()
-  onSheetWChanged: paintSheetLater()
   onSheetHChanged: paintSheetLater()
 
   Rectangle {
@@ -144,20 +148,21 @@ Item {
     height: root.sheetH + root.sheetPad * 2
     rotation: root.away * 14
     opacity: Math.min(1, Math.max(0, (root.t - 0.9) / 0.085)) * (1 - root.away)
-    visible: !!root.shownPlane
+    // kept visible (at no opacity) while there is a sheet to have ready
+    visible: !!root.sheetPlane
     renderStrategy: Canvas.Cooperative
     property string paintedFor: ""
     onVisibleChanged: if (visible) root.paintSheetLater()
     onWidthChanged: root.paintSheetLater()
-    onHeightChanged: root.paintSheetLater()
     onAvailableChanged: if (available) root.paintSheetLater()
-    onOpacityChanged: if (opacity > 0 && paintedFor !== (root.shownPlane ? root.shownPlane.id + ":" + width : "")) root.paintSheetLater()
+    onOpacityChanged: if (opacity > 0 && paintedFor !== root.sheetKey) root.paintSheetLater()
     onPaint: {
+      if (paintedFor === root.sheetKey && root.sheetKey) return
       var ctx = getContext("2d")
       ctx.clearRect(0, 0, width, height)
-      var p = root.shownPlane
+      var p = root.sheetPlane
       if (!p || width < 2 || height < 2) return
-      paintedFor = p.id + ":" + width
+      paintedFor = root.sheetKey
       Flight.paintSheet(ctx, root.sheetPad, root.sheetPad, root.sheetW, root.sheetH, p.paper, p.id, 1)
     }
   }
@@ -181,7 +186,8 @@ Item {
     opacity: Math.max(0, (root.t - 0.88) / 0.1) * (1 - root.away * 2)
     rotation: root.away * 14
     transformOrigin: Item.Center
-    visible: opacity > 0.01 && !!root.shownPlane
+    // visible at no opacity too, so the stamp is inked before the click
+    visible: !!root.sheetPlane
 
     Text {
       id: fromLine
@@ -234,7 +240,7 @@ Item {
     StampInk {
       id: stampMark
       name: root.stampName
-      seed: root.shownPlane ? root.shownPlane.id : ""
+      seed: root.sheetPlane ? root.sheetPlane.id : ""
       paperName: root.paperName
       size: Math.round(root.sheetW * 0.27)
       word: root.svc && Ink.isWord(root.stampName) ? root.svc.strings.t(Ink.wordKey(root.stampName)) : ""

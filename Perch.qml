@@ -12,6 +12,7 @@ Item {
   property real floorOffset: 3
   property string fromLabel: ""
   signal openRequested()
+  signal hovered()
 
   readonly property alias hitArea: hit
   property real stir: 0              // 0 resting, 1 pointed at
@@ -69,7 +70,7 @@ Item {
       anchors.fill: parent
       hoverEnabled: true
       cursorShape: Qt.PointingHandCursor
-      onEntered: root.stir = 1
+      onEntered: { root.stir = 1; root.hovered() }
       onExited: root.stir = 0
       onClicked: root.openRequested()
     }

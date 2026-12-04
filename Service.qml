@@ -293,7 +293,7 @@ Item {
     var plan = Flight.plan({ width: screenW, height: screenH, groundY: floorY, landAt: p.x, seed: p.id, size: 150 })
     p.x = plan.rest.x
     p.pose = { pitch: plan.rest.pitch, yaw: plan.rest.yaw, roll: plan.rest.roll, dir: plan.rest.dir, depth: 1 }
-    notify(strings.t("notify.incoming.title").split("%1").join(p.from), excerpt(p.text))
+    notify(strings.t("notify.incoming.title").split("%1").join(p.from), excerpt(p.text), "incoming", p.id)
     if (reduceMotion) { land(p); return }
     flying = { plane: p, plan: plan }
   }
@@ -311,6 +311,7 @@ Item {
 
   function letGo(id) {
     resting = resting.filter(function(p) { return p.id !== id })
+    if (hoverNote && hoverNote.id === id) hoverNote = null
     if (openNote && openNote.id === id) openNote = null
     saveInbox()
   }
@@ -467,10 +468,10 @@ Item {
           j.due = Date.now() + wait
           root.outQueue = root.outQueue.concat([j])
           // say so once, the first time it has to wait
-          if (j.tries === 2) root.notify(root.strings.t("notify.waiting.title").split("%1").join(j.to), root.strings.t("notify.waiting.body"))
+          if (j.tries === 2) root.notify(root.strings.t("notify.waiting.title").split("%1").join(j.to), root.strings.t("notify.waiting.body"), "waiting")
         } else {
           root.lastFailure = { to: j.to, text: j.text, paper: j.paper, stamp: j.stamp, why: e }
-          root.notify(root.strings.t("notify.failed.title").split("%1").join(j.to), root.strings.t("error." + e.replace(/:.*/, "")).split("%name").join(j.to).split("%tool").join(e.replace(/^[a-z]+:?/, "")))
+          root.notify(root.strings.t("notify.failed.title").split("%1").join(j.to), root.strings.t("error." + e.replace(/:.*/, "")).split("%name").join(j.to).split("%tool").join(e.replace(/^[a-z]+:?/, "")), "waiting")
         }
       }
       root.sendState = root.outQueue.length ? "sending" : ""
@@ -707,8 +708,8 @@ Item {
     if (!hit) return
     sent = next
     sentFile.setText(JSON.stringify({ sent: sent }) + "\n")
-    if (o.state === "landed") notify(strings.t("notify.landed.title").split("%1").join(hit.to), strings.t("notify.landed.body"))
-    else notify(strings.t("notify.opened.title").split("%1").join(hit.to), strings.t("notify.opened.body"))
+    if (o.state === "landed") notify(strings.t("notify.landed.title").split("%1").join(hit.to), strings.t("notify.landed.body"), "landed")
+    else notify(strings.t("notify.opened.title").split("%1").join(hit.to), strings.t("notify.opened.body"), "opened")
     flash(o.state)
   }
 
@@ -737,18 +738,46 @@ Item {
   // notifications may render markup, so nothing from a plane reaches them raw
   function plain(t) { return String(t || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;") }
   property var noteQueue: []
-  function notify(title, body) {
-    noteQueue = noteQueue.concat([[plain(title), plain(body)]])
+  // kind is incoming | landed | opened | waiting: each has its own airmail
+  // badge, and a plane that just arrived can be opened from the notification
+  function iconFor(kind) { return String(Qt.resolvedUrl("assets/" + kind + ".svg")).replace(/^file:\/\//, "") }
+  function notifyArgs(title, body, kind) {
+    var a = ["notify-send", "--app-name=Paper Planes", "--icon=" + iconFor(kind),
+             "--urgency=" + (kind === "incoming" ? "normal" : "low"),
+             "--category=" + (kind === "incoming" ? "im.received" : kind === "waiting" ? "transfer.error" : "transfer.complete"),
+             "--expire-time=" + (kind === "incoming" ? 12000 : 7000),
+             "--hint=string:x-canonical-private-synchronous:paperplanes-" + kind]
+    return a
+  }
+  function notify(title, body, kind, planeId) {
+    kind = ["incoming", "landed", "opened", "waiting"].indexOf(kind) >= 0 ? kind : "incoming"
+    var args = notifyArgs(plain(title), plain(body), kind)
+    // the newest arrival gets an Open button; it waits on its own process so
+    // the other notifications never queue behind it
+    if (kind === "incoming" && planeId && /^[A-Za-z0-9_-]{1,64}$/.test(planeId)) {
+      openNotifyProc.running = false
+      openNotifyProc.planeId = planeId
+      openNotifyProc.command = args.concat(["--action=open=" + plain(strings.t("notify.action.open")), "--wait", "--", plain(title), plain(body)])
+      Qt.callLater(function () { openNotifyProc.running = true })
+      return
+    }
+    noteQueue = noteQueue.concat([args.concat(["--", plain(title), plain(body)])])
     pumpNotes()
   }
   function pumpNotes() {
     if (notifyProc.running || !noteQueue.length) return
-    var n = noteQueue[0]
+    notifyProc.command = noteQueue[0]
     noteQueue = noteQueue.slice(1)
-    notifyProc.command = ["notify-send", "--app-name=Paper Planes", "--icon=mail-send", "--", n[0], n[1]]
     notifyProc.running = true
   }
   Process { id: notifyProc; onExited: Qt.callLater(root.pumpNotes) }
+  Process {
+    id: openNotifyProc
+    property string planeId: ""
+    stdout: SplitParser {
+      onRead: function(line) { if (String(line).trim() === "open") root.read(openNotifyProc.planeId, false) }
+    }
+  }
 
   // What the bar shows, most important first.
   property string flashState: ""     // sent | landed | opened, for a few seconds
@@ -792,6 +821,7 @@ Item {
     }
   }
   function closeNote() { openNote = null }
+  property var hoverNote: null
 
   // ---------------------------------------------------------------- windows
 
@@ -850,6 +880,7 @@ Item {
         floorOffset: root.screenH - root.floorY
         fromLabel: root.strings.t("perch.from").arg(perchWindow.modelData.from)
         onOpenRequested: root.read(perchWindow.modelData.id, false)
+        onHovered: root.hoverNote = perchWindow.modelData
       }
     }
   }
@@ -922,6 +953,7 @@ Item {
       anchors.fill: parent
       service: root
       plane: root.openNote
+      preloadPlane: root.hoverNote || (root.resting.length ? root.resting[root.resting.length - 1] : null)
       length: root.planeLength
       floorY: root.floorY
       onReplyRequested: function(to) { root.closeNote(); root.compose(to) }
