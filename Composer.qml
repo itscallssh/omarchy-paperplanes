@@ -46,6 +46,9 @@ Item {
       toField.text = svc && svc.composerTo ? svc.composerTo : ""
       Qt.callLater(root.focusFirst)
     } else {
+      // closed mid-fold (a shell toggle, the service): the letter is already
+      // on its way, so let the dart go rather than leave it hanging
+      if (folding) { launch(); return }
       // the window stays mapped, so the sheet has to take itself away
       showIn.stop()
       showOut.restart()
@@ -110,11 +113,29 @@ Item {
     PauseAnimation { duration: Style.duration(140) }
     ScriptAction { script: root.launch() }
   }
+  // Hands the dart to the sky and puts the sheet away, whatever happens.
+  // A sheet left folding keeps its window taking every click on the screen,
+  // so this is the one way out of folding, and nothing is allowed to skip it.
   function launch() {
-    var seed = throwSeed, p = paperName
+    if (!folding) return
+    var seed = throwSeed, p = paperName, x = width / 2, y = root.planeY()
+    foldUp.stop()
+    showIn.stop(); showOut.stop()
+    shown = 0
+    folding = false
+    fold = 0
+    hover = 0
     stampName = ""
     body.text = ""
-    root.thrown(width / 2, root.planeY(), p, seed)
+    try { root.thrown(x, y, p, seed) }
+    catch (e) { console.warn("paperplanes: throw failed: " + e); root.dismissed() }
+  }
+  // belt and braces: the fold takes about 1.3 s, so a sheet still folding
+  // after 4 s has lost its animation and goes now
+  Timer {
+    interval: 4000
+    running: root.folding
+    onTriggered: root.launch()
   }
 
   // where the folded dart hangs
@@ -122,7 +143,7 @@ Item {
   function planeY() { return sheetY + sheetH * 0.5 + Math.sin(hover) * 4 }
   readonly property int throwDir: 1
   FrameAnimation {
-    running: root.folding && root.visible
+    running: root.folding
     onTriggered: { root.hover += frameTime * 3; plane.requestPaint() }
   }
   onFoldChanged: plane.requestPaint()
@@ -176,7 +197,7 @@ Item {
     height: width
     x: Math.round(root.width / 2 - width / 2)
     y: Math.round(root.sheetY + root.sheetH / 2 - height / 2)
-    visible: root.fold >= 0.02
+    visible: root.folding && root.fold >= 0.02
     renderStrategy: Canvas.Cooperative
     onPaint: {
       var ctx = getContext("2d")

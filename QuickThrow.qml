@@ -93,6 +93,13 @@ Item {
     // it goes at once; sealing and delivery carry on behind it
     launch.restart()
   }
+  // belt and braces: the strip goes in under half a second, so one still
+  // sending after 3 s has lost its animation and throws now
+  Timer {
+    interval: 3000
+    running: root.sending && root.active
+    onTriggered: { launch.stop(); launchT = 1; root.thrown(strip.x + strip.width * 0.82, strip.y + strip.height / 2, root.paperName, root.seed) }
+  }
   function nudge() { shake = false; shake = true; shakeAnim.restart() }
 
   // the strip folds away to the right and the plane goes

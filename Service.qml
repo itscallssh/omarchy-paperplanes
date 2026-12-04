@@ -416,6 +416,10 @@ Item {
     if (linkState === "offline") check()
   }
   function closeComposer() { composerOpen = false }
+  function safeThrow(x, y, paperName, seed) {
+    try { skyScene.throwFrom(x, y, paperName, seed) }
+    catch (e) { console.warn("paperplanes: sky throw failed: " + e) }
+  }
 
   // Planes you threw wait here until one of the two routes takes them. The
   // plane on screen has already gone; this is the post behind it. A plane
@@ -959,7 +963,8 @@ Item {
     screen: root.targetScreen
     visible: true
     color: "transparent"
-    mask: root.composerOpen || composer.folding ? composerFull : noInput
+    // only while it's open: nothing else may keep it holding the screen
+    mask: root.composerOpen ? composerFull : noInput
     Region { id: composerFull; item: composer }
     anchors { top: true; bottom: true; left: true; right: true }
     exclusionMode: ExclusionMode.Ignore
@@ -972,7 +977,8 @@ Item {
       anchors.fill: parent
       service: root
       active: root.composerOpen
-      onThrown: function(x, y, paperName, seed) { skyScene.throwFrom(x, y, paperName, seed); root.composerOpen = false }
+      // close first, so a failing throw can never leave the sheet holding the screen
+      onThrown: function(x, y, paperName, seed) { root.composerOpen = false; root.safeThrow(x, y, paperName, seed) }
       onDismissed: root.composerOpen = false
     }
   }
@@ -996,7 +1002,7 @@ Item {
       anchors.fill: parent
       service: root
       active: root.quickOpen
-      onThrown: function(x, y, paperName, seed) { skyScene.throwFrom(x, y, paperName, seed); root.quickOpen = false }
+      onThrown: function(x, y, paperName, seed) { root.quickOpen = false; root.safeThrow(x, y, paperName, seed) }
       onExpand: function(to, text) { root.quickOpen = false; root.compose(to); composer.prefill(text) }
       onDismissed: root.quickOpen = false
     }
