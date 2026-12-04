@@ -2,8 +2,10 @@
 # Paper Planes: the courier behind the shell plugin.
 #
 # Who you are is your GitHub name, proved by signing in to GitHub once with
-# nothing but gist permission. Each computer makes its own plane key and
-# lists its public half in a public gist of yours called paperplanes.json,
+# nothing but gist permission. Each computer makes its own pair of plane keys
+# (Ed25519 to sign, X25519 to be sealed to) with the openssl every Arch system
+# already has, and lists their public halves in a public gist of yours called
+# paperplanes.json,
 # your "card". Friends' computers read that card to seal planes to you, to
 # check that a plane really came from you, and to see that you have Paper
 # Planes at all. Sealed planes travel two ways at once and the first to
@@ -19,7 +21,7 @@
 #   planes logout              take this computer off your card and sign out
 #   planes status              one JSON line: signedout|linked|offline|missing
 #   planes publish             put this computer's key on your card
-#   planes who NAME            yes SEEN | noplanes | nouser
+#   planes who NAME            yes SEEN | old | noplanes | nouser
 #   planes find PREFIX         GitHub names starting with PREFIX, one per line
 #   planes send ME TO FILE     fold FILE ({"text","paper","stamp"}) and throw it
 #   planes ack ME TO ID STATE  tell TO their plane ID has landed or been opened
@@ -36,7 +38,7 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 STATE="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/paperplanes"
-KEY="$STATE/key"
+KEY="$STATE/plane"          # plane.sign, plane.box (private), plane.pub
 AUTH="$STATE/auth.json"
 TOKEN_FILE="$STATE/token"
 RELAY="${PAPERPLANES_RELAY:-https://ntfy.sh}"
@@ -45,7 +47,7 @@ GITHUB="${PAPERPLANES_GITHUB:-https://github.com}"
 CLIENT_ID="Ov23liYpVGDBTsqfRTVw"
 REPO="https://github.com/itscallssh/omarchy-paperplanes"
 CARD="paperplanes.json"
-NS="paperplanes@v1"
+NS="paperplanes@v3"
 MAX_TEXT=1500
 MAX_KEYS=8
 VERSION="$(jq -r '.version // "2"' "$HERE/manifest.json" 2>/dev/null || echo 2)"
@@ -59,7 +61,8 @@ mkdir -p "$STATE/cards" && chmod 700 "$STATE"
 
 die() { printf '%s\n' "$1" >&2; exit "${2:-1}"; }
 valid_user() { [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9]|-[A-Za-z0-9]){0,38}$ ]]; }
-valid_key() { [[ "$1" =~ ^ssh-ed25519\ AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$ ]]; }
+# one computer's public keys: "pp3 <Ed25519, base64> <X25519, base64>"
+valid_key() { [[ "$1" =~ ^pp3\ [A-Za-z0-9+/]{43}=\ [A-Za-z0-9+/]{43}=$ ]]; }
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 topic() { printf 'pp1-%s' "$(printf 'paperplanes:v1:%s' "$(lower "$1")" | sha256sum | cut -c1-40)"; }
 need() { for c in "$@"; do command -v "$c" >/dev/null 2>&1 || die "missing:$c" 4; done; }
@@ -120,7 +123,7 @@ card_of() {
     local a; a="$(age_of "$cache")"
     local none; none="$(jq -r '.none // ""' "$cache" 2>/dev/null)"
     if [[ -n "$none" ]]; then
-      if (( a < (ttl < 300 ? ttl : 300) )); then [[ "$none" == nouser ]] && return 11; return 10; fi
+      if (( a < (ttl < 300 ? ttl : 300) )); then [[ "$none" == nouser ]] && return 11; [[ "$none" == old ]] && return 12; return 10; fi
     elif (( a < ttl )); then cat "$cache"; return 0
     fi
   fi
@@ -129,6 +132,7 @@ card_of() {
   case "$rc" in
     0) cp "$tmp/out" "$cache.$$" && mv -f "$cache.$$" "$cache"; cat "$tmp/out" ;;
     10) put "$cache" '{"none":"noplanes"}' ;;
+    12) put "$cache" '{"none":"old"}' ;;
     11) put "$cache" '{"none":"nouser"}' ;;
     *) # GitHub unreachable: the last card we saw is better than nothing
        if [[ -s "$cache" ]] && jq -e '.keys' "$cache" >/dev/null 2>&1; then cat "$cache"; rc=0; fi ;;
@@ -170,33 +174,38 @@ fetch_card() {   # fetch_card user tmpdir
     "$tmp/gist" >/dev/null 2>&1 || return 10
   jq -r --arg f "$CARD" '.files[$f].content' "$tmp/gist" > "$tmp/card" 2>/dev/null || return 10
   # Strict, and closed on anything odd: the right app and version, the owner's
-  # own name, 1 to 8 keys, every one a bare ssh-ed25519 key. One bad key
+  # own name, 1 to 8 computers, every one a pp3 key pair. One bad key
   # rejects the whole card rather than quietly trusting the rest.
   rc=0
   jq -ce --arg u "$u" --arg gist "$id" --argjson max "$MAX_KEYS" '
     select(type == "object"
-      and .app == "paperplanes" and .v == 2
+      and .app == "paperplanes" and .v == 3
       and (.user | type) == "string" and (.user | ascii_downcase) == $u
       and (.keys | type) == "array" and (.keys | length) >= 1 and (.keys | length) <= $max
-      and all(.keys[]; type == "string" and test("^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$"))
+      and all(.keys[]; type == "string" and test("^pp3 [A-Za-z0-9+/]{43}= [A-Za-z0-9+/]{43}=$"))
       and ((.seen // 0) | type) == "number")
     | {user, keys: (.keys | reduce .[] as $k ([]; if index([$k]) then . else . + [$k] end)),
        seen: ((.seen // 0) | floor), version: ((.version // "") | tostring | .[0:16]), gist: $gist}' "$tmp/card" 2>/dev/null || rc=10
+  # a card from Paper Planes 2.x (SSH keys, sealed with age): they have it,
+  # but need to update before a plane can reach them
+  if (( rc == 10 )) && jq -e --arg u "$u" 'type == "object" and .app == "paperplanes" and .v == 2
+      and (.user | type) == "string" and (.user | ascii_downcase) == $u' "$tmp/card" >/dev/null 2>&1; then rc=12; fi
   return "$rc"
 }
 
-# The public keys on USER's card, one per line, that ssh-keygen accepts.
+# The computers on USER's card, one "pp3 SIGN BOX" line each, both halves
+# real 32-byte keys.
 card_keys() {   # card_keys USER [fresh]
   local card rc=0
   card="$(card_of "$1" 3600 "${2:-}")" || rc=$?
   (( rc == 0 )) || return "$rc"
-  local k one; one="$(mktemp)"
+  local k
   while IFS= read -r k; do
     valid_key "$k" || continue
-    printf '%s\n' "$k" > "$one"
-    ssh-keygen -l -f "$one" >/dev/null 2>&1 && printf '%s\n' "$k"
+    [[ "$(cut -d' ' -f2 <<<"$k" | base64 -d 2>/dev/null | wc -c)" == 32 ]] || continue
+    [[ "$(cut -d' ' -f3 <<<"$k" | base64 -d 2>/dev/null | wc -c)" == 32 ]] || continue
+    printf '%s\n' "$k"
   done < <(jq -r '.keys[]?' <<<"$card")
-  rm -f "$one"
 }
 
 # Your own card's gist: prints "ID" and leaves its keys in $1/keys.
@@ -226,7 +235,7 @@ own_gist() {   # own_gist tmpdir me
   code="$(api GET "$API/gists/$id" "$tmp/gist")" || return 3
   [[ "$code" == 200 ]] || { limited "$code" "$tmp/gist.h" && return 5; return 3; }
   jq -r --arg f "$CARD" '.files[$f].content // "" | (fromjson? // {}) | (.keys // [])[]? | strings' "$tmp/gist" 2>/dev/null \
-    | while IFS= read -r k; do k="$(cut -d' ' -f1,2 <<<"$k")"; valid_key "$k" && printf '%s\n' "$k"; done > "$tmp/keys"
+    | while IFS= read -r k; do valid_key "$k" && printf '%s\n' "$k"; done > "$tmp/keys"
   printf '%s\n' "$id"
 }
 
@@ -237,7 +246,8 @@ publish() {   # publish [remove]
   local mode="${1:-add}" me; me="$(me_signed_in)"
   valid_user "$me" || return 7
   [[ -s "$KEY.pub" ]] || make_key >/dev/null || return 1
-  local mine; mine="$(cut -d' ' -f1,2 "$KEY.pub")"
+  local mine; mine="$(head -n 1 "$KEY.pub")"
+  valid_key "$mine" || return 1
   local tmp rc=0 id; tmp="$(mktemp -d)"
   id="$(own_gist "$tmp" "$me")" || rc=$?
   if (( rc != 0 )); then rm -rf "$tmp"; return "$rc"; fi
@@ -258,7 +268,7 @@ publish() {   # publish [remove]
   fi
   [[ "$mode" == remove && -z "$id" ]] && { rm -rf "$tmp"; echo "removed"; return 0; }
   jq -n --arg u "$me" --rawfile k "$tmp/k" --argjson seen "$(date +%s)" --arg version "$VERSION" --arg get "$REPO" \
-    '{app: "paperplanes", v: 2, user: $u, keys: ($k | split("\n") | map(select(length > 0))), seen: $seen, version: $version, get: $get}' > "$tmp/card"
+    '{app: "paperplanes", v: 3, user: $u, keys: ($k | split("\n") | map(select(length > 0))), seen: $seen, version: $version, get: $get}' > "$tmp/card"
   jq -n --rawfile c "$tmp/card" --arg f "$CARD" \
     '{description: "Paper Planes for Omarchy: my public plane keys, so friends can throw paper planes to me.", public: true, files: {($f): {content: $c}}}' > "$tmp/body"
   if [[ -n "$id" ]]; then
@@ -289,18 +299,25 @@ cmd_publish() {
 # Is the card up to date with this computer's key, and less than a day old?
 card_fresh() {
   [[ -s "$STATE/published" && -s "$KEY.pub" ]] || return 1
-  [[ "$(cat "$STATE/published")" == "$(cut -d' ' -f1,2 "$KEY.pub")" ]] || return 1
+  [[ "$(cat "$STATE/published")" == "$(head -n 1 "$KEY.pub")" ]] || return 1
   (( $(age_of "$STATE/published") < 86400 ))
 }
 
 # ---------------------------------------------------------------- signing in
 
 make_key() {
-  need ssh-keygen
-  if [[ ! -s "$KEY" ]]; then
-    ssh-keygen -q -t ed25519 -N "" -C "paper-planes@$(hostname 2>/dev/null || echo omarchy)" -f "$KEY" >/dev/null </dev/null || die "keygen" 1
-    chmod 600 "$KEY"
-    rm -f "$STATE/published"
+  need openssl
+  if [[ ! -s "$KEY.sign" || ! -s "$KEY.box" ]] || ! valid_key "$(head -n 1 "$KEY.pub" 2>/dev/null)"; then
+    local t; t="$(mktemp -d "$STATE/.key.XXXXXX")"
+    openssl genpkey -algorithm ED25519 -out "$t/sign" 2>/dev/null \
+      && openssl genpkey -algorithm X25519 -out "$t/box" 2>/dev/null \
+      && printf 'pp3 %s %s\n' "$(raw_pub "$t/sign")" "$(raw_pub "$t/box")" > "$t/pub" \
+      && valid_key "$(cat "$t/pub")" || { rm -rf "$t"; die "keygen" 1; }
+    chmod 600 "$t/sign" "$t/box"
+    mv -f "$t/sign" "$KEY.sign"; mv -f "$t/box" "$KEY.box"; mv -f "$t/pub" "$KEY.pub"
+    rm -rf "$t"
+    # v2's SSH-format key and the pins made with it
+    rm -f "$STATE/key" "$STATE/key.pub" "$STATE/published"
   fi
   cat "$KEY.pub"
 }
@@ -417,8 +434,7 @@ device_login() {
 cmd_login() {
   command -v curl >/dev/null 2>&1 || fail "missing:curl"
   command -v jq >/dev/null 2>&1 || { printf '{"event":"error","reason":"missing:jq"}\n'; exit 1; }
-  command -v ssh-keygen >/dev/null 2>&1 || fail "missing:ssh-keygen"
-  command -v age >/dev/null 2>&1 || fail "missing:age"
+  command -v openssl >/dev/null 2>&1 || fail "missing:openssl"
   make_key >/dev/null
   if [[ "${1:-}" != --device ]]; then try_gh && return 0; fi
   device_login
@@ -442,10 +458,14 @@ cmd_logout() {
 
 # Where we stand, as one JSON line, and the card put right if it needs it.
 cmd_status() {
-  local t
-  for t in jq curl ssh-keygen age; do
-    command -v "$t" >/dev/null 2>&1 || { printf '{"state":"missing","tool":"%s"}\n' "$t"; return 0; }
+  local t lack=()
+  for t in jq curl openssl gzip; do
+    command -v "$t" >/dev/null 2>&1 || lack+=("$t")
   done
+  if (( ${#lack[@]} )); then
+    printf '{"state":"missing","tool":"%s","tools":"%s"}\n' "${lack[0]}" "${lack[*]}"
+    return 0
+  fi
   make_key >/dev/null
   rm -rf "$STATE/keys"   # v1's cache of GitHub SSH keys
   local me; me="$(me_signed_in)"
@@ -482,6 +502,102 @@ cmd_status() {
 
 # ---------------------------------------------------------------- planes
 
+# ---- the sealing, with nothing but openssl
+#
+# A plane is signed, then sealed to every computer on the recipient's card:
+#   sig    = Ed25519(sender's sign key, "paperplanes@v3\n" + note)
+#   inner  = gzip(base64(note) "\n" base64(sig))
+#   CK     = 64 random bytes (32 to encrypt, 32 to authenticate)
+#   body   = AES-256-CTR(CK[0:32], iv) of inner, tag = HMAC-SHA256(CK[32:64], "pp3" iv body)
+#   per computer: shared = X25519(fresh one-time key, its box key),
+#                 KEK = HKDF-SHA256(shared, salt = one-time pub + box pub, "pp3-wrap"),
+#                 wrap = AES-256-CTR(KEK, iv 0) of CK (the KEK is never used twice)
+# A wrong wrap gives a wrong CK and the tag fails, so nothing unauthenticated
+# is ever unzipped or parsed. The keys that live for one plane only pass
+# through openssl's arguments; private keys never do, and stay in files.
+b2h() { od -An -tx1 -v | tr -d ' \n'; }
+h2b() { local h; h="$(tr -cd '0-9a-f')"; printf '%b' "$(sed 's/../\\x&/g' <<<"$h")"; }
+raw_pub() { openssl pkey -in "$1" -pubout -outform DER 2>/dev/null | tail -c 32 | base64 -w0; }
+SPKI_ED="302a300506032b6570032100"
+SPKI_X="302a300506032b656e032100"
+der_of() {   # der_of PREFIX B64 OUT: a bare 32-byte public key as openssl wants it
+  { h2b <<<"$1"; base64 -d <<<"$2" 2>/dev/null; } > "$3"
+  [[ "$(wc -c < "$3")" == 44 ]]
+}
+kid() { base64 -d <<<"$1" 2>/dev/null | sha256sum | cut -c1-16; }
+fingerprint() { printf '%s' "$1" | sha256sum | cut -c1-32; }
+kek() {   # kek SHARED_HEX SALT_HEX
+  openssl kdf -keylen 32 -kdfopt digest:SHA256 -kdfopt "hexkey:$1" -kdfopt "hexsalt:$2" -kdfopt info:pp3-wrap HKDF 2>/dev/null \
+    | tr -d ':\n' | tr '[:upper:]' '[:lower:]'
+}
+hmac() {   # hmac KEY_HEX FILE
+  openssl mac -digest SHA256 -macopt "hexkey:$1" -in "$2" HMAC 2>/dev/null | tr -d '\n' | tr '[:upper:]' '[:lower:]'
+}
+
+seal() {   # seal INNERFILE RECIPIENTS TMP: prints the sealed plane as one base64 line
+  local in="$1" recips="$2" t="$3"
+  local ck iv zero="00000000000000000000000000000000"
+  ck="$(openssl rand -hex 64)"; iv="$(openssl rand -hex 16)"
+  [[ ${#ck} == 128 && ${#iv} == 32 ]] || return 1
+  openssl enc -aes-256-ctr -K "${ck:0:64}" -iv "$iv" -in "$in" -out "$t/ct" 2>/dev/null || return 1
+  { printf 'pp3'; h2b <<<"$iv"; cat "$t/ct"; } > "$t/mac.in"
+  local tag; tag="$(hmac "${ck:64:64}" "$t/mac.in")"
+  [[ ${#tag} == 64 ]] || return 1
+  openssl genpkey -algorithm X25519 -out "$t/eph" 2>/dev/null || return 1
+  local epub; epub="$(raw_pub "$t/eph")"
+  local ephex; ephex="$(base64 -d <<<"$epub" | b2h)"
+  : > "$t/wraps"
+  local line box shared k w n=0
+  while IFS= read -r line; do
+    box="$(cut -d' ' -f3 <<<"$line")"
+    der_of "$SPKI_X" "$box" "$t/peer" || continue
+    shared="$(openssl pkeyutl -derive -inkey "$t/eph" -peerkey "$t/peer" -peerform DER 2>/dev/null | b2h)"
+    [[ ${#shared} == 64 ]] || continue
+    k="$(kek "$shared" "$ephex$(base64 -d <<<"$box" | b2h)")"
+    [[ ${#k} == 64 ]] || continue
+    w="$(h2b <<<"$ck" | openssl enc -aes-256-ctr -K "$k" -iv "$zero" 2>/dev/null | base64 -w0)"
+    [[ -n "$w" ]] || continue
+    jq -nc --arg k "$(kid "$box")" --arg w "$w" '{k: $k, w: $w}' >> "$t/wraps"
+    n=$(( n + 1 ))
+  done < "$recips"
+  (( n > 0 )) || return 1
+  rm -f "$t/eph"
+  jq -nc --arg e "$epub" --arg iv "$iv" --arg t "$tag" --rawfile ct <(base64 -w0 "$t/ct") --slurpfile w "$t/wraps" \
+    '{pp: 3, e: $e, iv: $iv, t: $t, w: $w, c: $ct}' | base64 -w0
+}
+
+unseal() {   # unseal SEALEDFILE TMP: writes the inner plane to TMP/inner, or fails
+  local f="$1" t="$2"
+  jq -e '(.pp == 3) and (.e | type == "string" and test("^[A-Za-z0-9+/]{43}=$"))
+    and (.iv | type == "string" and test("^[0-9a-f]{32}$")) and (.t | type == "string" and test("^[0-9a-f]{64}$"))
+    and (.w | type == "array" and length >= 1 and length <= 8)
+    and all(.w[]; (.k | type == "string" and test("^[0-9a-f]{16}$")) and (.w | type == "string" and test("^[A-Za-z0-9+/]{86}==$")))
+    and (.c | type == "string" and length < 90000)' "$f" >/dev/null 2>&1 || return 1
+  local mybox; mybox="$(cut -d' ' -f3 "$KEY.pub" 2>/dev/null)"
+  [[ -n "$mybox" ]] || return 1
+  local w; w="$(jq -r --arg k "$(kid "$mybox")" '[.w[] | select(.k == $k) | .w] | first // empty' "$f")"
+  [[ -n "$w" ]] || return 1
+  local epub iv tag; epub="$(jq -r .e "$f")"; iv="$(jq -r .iv "$f")"; tag="$(jq -r .t "$f")"
+  der_of "$SPKI_X" "$epub" "$t/peer" || return 1
+  local shared; shared="$(openssl pkeyutl -derive -inkey "$KEY.box" -peerkey "$t/peer" -peerform DER 2>/dev/null | b2h)"
+  [[ ${#shared} == 64 ]] || return 1
+  local k; k="$(kek "$shared" "$(base64 -d <<<"$epub" | b2h)$(base64 -d <<<"$mybox" | b2h)")"
+  [[ ${#k} == 64 ]] || return 1
+  local ck; ck="$(base64 -d <<<"$w" 2>/dev/null | openssl enc -d -aes-256-ctr -K "$k" -iv 00000000000000000000000000000000 2>/dev/null | b2h)"
+  [[ ${#ck} == 128 ]] || return 1
+  jq -r .c "$f" | base64 -d > "$t/ct" 2>/dev/null || return 1
+  { printf 'pp3'; h2b <<<"$iv"; cat "$t/ct"; } > "$t/mac.in"
+  [[ "$(hmac "${ck:64:64}" "$t/mac.in")" == "$tag" ]] || return 1
+  openssl enc -d -aes-256-ctr -K "${ck:0:64}" -iv "$iv" -in "$t/ct" 2>/dev/null | gunzip 2>/dev/null | head -c 65536 > "$t/inner"
+  [[ -s "$t/inner" ]]
+}
+
+sign_note() {   # sign_note NOTEFILE: prints the signature, base64
+  { printf '%s\n' "$NS"; cat "$1"; } > "$1.m"
+  openssl pkeyutl -sign -inkey "$KEY.sign" -rawin -in "$1.m" 2>/dev/null | base64 -w0
+  rm -f "$1.m"
+}
+
 # Folds a note into a sealed plane, printed as one line of base64.
 pack() {
   local me="$1" to="$2" file="$3" tmp
@@ -503,20 +619,27 @@ pack() {
   # who it can be sealed to comes first: no card, no plane
   local rc=0
   card_keys "$to" > "$tmp/recipients" || rc=$?
-  case "$rc" in 0) ;; 10) die "noplanes" 3 ;; 11) die "nouser" 3 ;; 5) die "ratelimited" 3 ;; *) die "offline" 3 ;; esac
+  case "$rc" in 0) ;; 10) die "noplanes" 3 ;; 11) die "nouser" 3 ;; 12) die "old" 3 ;; 5) die "ratelimited" 3 ;; *) die "offline" 3 ;; esac
   [[ -s "$tmp/recipients" ]] || die "noplanes" 3
   put "$STATE/.lastid" "$id"
-  ssh-keygen -Y sign -q -f "$KEY" -n "$NS" "$tmp/note.json" >/dev/null 2>&1 </dev/null || die "sign" 1
-  { base64 -w0 "$tmp/note.json"; printf '\n'; cat "$tmp/note.json.sig"; } | gzip -9 | age -R "$tmp/recipients" 2>/dev/null | base64 -w0 || die "seal" 1
+  local sig; sig="$(sign_note "$tmp/note.json")"
+  [[ ${#sig} == 88 ]] || die "sign" 1
+  { base64 -w0 "$tmp/note.json"; printf '\n%s\n' "$sig"; } | gzip -9 > "$tmp/inner"
+  seal "$tmp/inner" "$tmp/recipients" "$tmp" || die "seal" 1
 }
 
 verify_from() {   # verify_from FROM NOTE SIG [fresh]; prints the signing key's fingerprint
-  local allowed; allowed="$(mktemp)"
-  card_keys "$1" "${4:-}" 2>/dev/null | awk -v who="$(lower "$1")" '{print who, "namespaces=\"paperplanes@v1\"", $1, $2}' > "$allowed"
-  local rc=1 out=""
-  [[ -s "$allowed" ]] && out="$(ssh-keygen -Y verify -f "$allowed" -I "$(lower "$1")" -n "$NS" -s "$3" < "$2" 2>/dev/null)" && rc=0
-  rm -f "$allowed"
-  (( rc == 0 )) && grep -o 'SHA256:[A-Za-z0-9+/=]*' <<<"$out" | head -n 1
+  local t; t="$(mktemp -d)"
+  { printf '%s\n' "$NS"; cat "$2"; } > "$t/m"
+  local line k rc=1
+  while IFS= read -r line; do
+    k="$(cut -d' ' -f2 <<<"$line")"
+    der_of "$SPKI_ED" "$k" "$t/pub" || continue
+    if openssl pkeyutl -verify -pubin -inkey "$t/pub" -keyform DER -rawin -in "$t/m" -sigfile "$3" >/dev/null 2>&1; then
+      fingerprint "$k"; rc=0; break
+    fi
+  done < <(card_keys "$1" "${4:-}" 2>/dev/null)
+  rm -rf "$t"
   return "$rc"
 }
 
@@ -536,8 +659,8 @@ under_rate() {
 # you have not seen from them before still arrives, marked, so you can tell.
 # prints "first", "known" or "new"
 pin_key() {   # pin_key FROM FINGERPRINT
-  local f="$STATE/pins/$(lower "$1")"
-  mkdir -p "$STATE/pins"
+  local f="$STATE/pins3/$(lower "$1")"
+  mkdir -p "$STATE/pins3"
   if [[ ! -s "$f" ]]; then printf '%s\n' "$2" > "$f"; echo first
   elif grep -qxF "$2" "$f"; then echo known
   else printf '%s\n' "$2" >> "$f"; echo new
@@ -564,10 +687,11 @@ cmd_allow() {   # cmd_allow off | NAME... (friends-only from these names)
 unpack() {
   local me="$1" sealed="$2" tmp
   tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' RETURN
-  printf '%s' "$sealed" | base64 -d 2>/dev/null | head -c 65536 > "$tmp/sealed" || return 1
-  age -d -i "$KEY" "$tmp/sealed" 2>/dev/null | gunzip 2>/dev/null | head -c 65536 > "$tmp/inner" || return 1
+  printf '%s' "$sealed" | head -c 131072 | base64 -d 2>/dev/null > "$tmp/sealed" || return 1
+  unseal "$tmp/sealed" "$tmp" || return 1
   head -n 1 "$tmp/inner" | base64 -d 2>/dev/null > "$tmp/note.json" || return 1
-  tail -n +2 "$tmp/inner" > "$tmp/note.sig"
+  sed -n 2p "$tmp/inner" | base64 -d 2>/dev/null > "$tmp/note.sig" || return 1
+  [[ "$(wc -c < "$tmp/note.sig")" == 64 ]] || return 1
   jq -e 'type == "object"' "$tmp/note.json" >/dev/null 2>&1 || return 1
   local from to ts id
   from="$(jq -r '.from // ""' "$tmp/note.json")"; to="$(jq -r '.to // ""' "$tmp/note.json")"
@@ -648,11 +772,11 @@ post() {   # post RECIPIENT SEALED
 }
 
 cmd_send() {
-  need jq age ssh-keygen curl gzip base64
+  need jq openssl curl gzip base64
   local me="$1" to="$2" file="$3"
   valid_user "$me" || die "baduser" 2
   valid_user "$to" || die "baduser" 2
-  [[ -s "$KEY" ]] || die "nokey" 2
+  [[ -s "$KEY.sign" ]] || die "nokey" 2
   local sealed; sealed="$(pack "$me" "$to" "$file")" || exit $?
   [[ -n "$sealed" ]] || die "seal" 1
   post "$to" "$sealed"
@@ -662,7 +786,7 @@ cmd_send() {
 # A receipt: "your plane landed" or "your plane was opened", sealed and
 # signed like a plane, so nobody else can fake or read it.
 cmd_ack() {
-  need jq age ssh-keygen curl gzip base64
+  need jq openssl curl gzip base64
   local me="$1" to="$2" ref="$3" state="$4"
   valid_user "$me" || die "baduser" 2
   valid_user "$to" || die "baduser" 2
@@ -686,6 +810,7 @@ cmd_who() {
     0) printf 'yes %s\n' "$(jq -r '.seen // 0' <<<"$card")" ;;
     10) echo "noplanes" ;;
     11) echo "nouser" ;;
+    12) echo "old" ;;
     5) die "ratelimited" 3 ;;
     *) die "offline" 3 ;;
   esac
@@ -704,10 +829,10 @@ cmd_find() {
 }
 
 cmd_ping() {
-  need jq age ssh-keygen curl gzip base64
+  need jq openssl curl gzip base64
   local me="$1" to="$2"
   valid_user "$me" && valid_user "$to" || die "baduser" 2
-  [[ -s "$KEY" ]] || die "nokey" 2
+  [[ -s "$KEY.sign" ]] || die "nokey" 2
   local f; f="$(mktemp)"; echo '{"kind":"ping"}' > "$f"
   local sealed; sealed="$(pack "$me" "$to" "$f")"; local rc=$?; rm -f "$f"
   (( rc == 0 )) && [[ -n "$sealed" ]] || exit "$(( rc ? rc : 1 ))"
@@ -849,10 +974,10 @@ listen_gist() {   # listen_gist ME
 }
 
 cmd_listen() {
-  need jq age ssh-keygen curl gzip base64
+  need jq openssl curl gzip base64
   local me="$1"
   valid_user "$me" || die "baduser" 2
-  [[ -s "$KEY" ]] || make_key >/dev/null
+  [[ -s "$KEY.sign" ]] || make_key >/dev/null
   local dir; dir="$(mktemp -d)"; mkfifo "$dir/in"
   listen_gist "$me" > "$dir/in" 2>/dev/null & local g=$!
   listen_relay "$me" > "$dir/in" 2>/dev/null & local r=$!

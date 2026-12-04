@@ -40,7 +40,7 @@ Item {
   property bool shake: false
 
   readonly property var who: svc && parsed.done && svc.validName(parsed.name) ? svc.person(parsed.name) : null
-  readonly property bool blocked: !!who && (who.state === "nouser" || who.state === "noplanes")
+  readonly property bool blocked: !!who && (who.state === "nouser" || who.state === "noplanes" || who.state === "old")
 
   onActiveChanged: {
     if (active) {

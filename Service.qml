@@ -80,6 +80,41 @@ Item {
     if (loginState === "error" || linkState === "signedout") login()
     else check()
   }
+  // ---- tools Paper Planes needs and the computer lacks: put them in for you
+  property var missingTools: []
+  property bool installing: false
+  readonly property var toolPackages: ({ "jq": "jq", "curl": "curl", "openssl": "openssl", "gzip": "gzip" })
+  function installMissing() {
+    var pk = []
+    for (var i = 0; i < missingTools.length; i++) {
+      var p = toolPackages[missingTools[i]]
+      if (p && pk.indexOf(p) < 0) pk.push(p)
+    }
+    if (!pk.length || installProc.running) return
+    // a terminal asks for the password; Omarchy's own installer when it is there
+    installProc.command = ["bash", "-c",
+      'if command -v omarchy-launch-floating-terminal-with-presentation >/dev/null && command -v omarchy-pkg-add >/dev/null; then ' +
+      'exec omarchy-launch-floating-terminal-with-presentation "omarchy-pkg-add $*"; ' +
+      'else exec setsid xdg-terminal-exec bash -c "sudo pacman -S --needed $*; echo; read -rsn1 -p Done"; fi', "_"].concat(pk)
+    installProc.running = true
+    installing = true
+    installTries = 0
+    installWatch.restart()
+  }
+  Process { id: installProc }
+  // the terminal goes off on its own, so look again every few seconds until
+  // the tools are there, for ten minutes at most
+  property int installTries: 0
+  Timer {
+    id: installWatch
+    interval: 3000
+    repeat: true
+    running: false
+    onTriggered: {
+      if (root.linkState !== "missing" || ++root.installTries > 200) { stop(); root.installing = false; return }
+      root.check()
+    }
+  }
   function cancelLogin() {
     if (loginProc.running) loginProc.running = false
     loginState = ""
@@ -138,7 +173,15 @@ Item {
       var o = null
       try { o = JSON.parse(String(statusOut.text || "").trim().split("\n").pop()) } catch (e) { o = null }
       if (!o || typeof o !== "object") { root.linkState = "offline"; return }
-      if (o.state === "missing") { root.missingTool = /^[a-z-]{1,20}$/.test(String(o.tool)) ? o.tool : "age"; root.linkState = "missing"; return }
+      if (o.state === "missing") {
+        var tools = String(o.tools || o.tool || "").split(" ").filter(function(x) { return /^[a-z-]{1,20}$/.test(x) })
+        if (!tools.length) tools = ["jq"]
+        root.missingTools = tools
+        root.missingTool = tools.join(", ")
+        root.linkState = "missing"
+        return
+      }
+      root.installing = false
       if (o.state === "signedout") {
         root.user = ""
         root.migrating = o.legacy === true
@@ -460,8 +503,8 @@ Item {
         root.flash("sent")
       } else {
         var e = String(sendErr.text || "").trim().split("\n").pop()
-        e = /^(noplanes|nouser|offline|ratelimited|baduser|nokey|sign|seal|badnote|missing:[a-z-]+)$/.test(e) ? e : "failed"
-        if (e === "noplanes" || e === "nouser") root.setPerson(j.to, e)
+        e = /^(old|noplanes|nouser|offline|ratelimited|baduser|nokey|sign|seal|badnote|missing:[a-z-]+)$/.test(e) ? e : "failed"
+        if (e === "old" || e === "noplanes" || e === "nouser") root.setPerson(j.to, e)
         var again = (e === "offline" || e === "ratelimited" || e === "failed" || e === "seal" || e === "sign") && Date.now() - j.made < 86400000
         if (again) {
           var wait = root.backoff[Math.min(j.tries, root.backoff.length - 1)] * 1000
@@ -506,7 +549,7 @@ Item {
   }
 
   // What we know about a name you are typing:
-  //   checking | online | installed | noplanes | nouser | offline | limited | you
+  //   checking | online | installed | old | noplanes | nouser | offline | limited | you
   // installed and noplanes come from their card (a paperplanes.json gist);
   // online is their computer answering a sealed knock right now.
   property var people: ({})
@@ -546,7 +589,7 @@ Item {
       if (n !== root.lookingUp) return
       var out = String(whoOut.text || "").trim()
       if (code !== 0) { root.setPerson(n, String(whoErr.text || "").trim() === "ratelimited" ? "limited" : "offline"); return }
-      if (out === "nouser" || out === "noplanes") { root.setPerson(n, out); return }
+      if (out === "nouser" || out === "noplanes" || out === "old") { root.setPerson(n, out); return }
       var m = /^yes (\d{1,12})$/.exec(out)
       if (!m) { root.setPerson(n, "offline"); return }
       var seen = Number(m[1])
@@ -636,6 +679,9 @@ Item {
   // for friends who don't have it yet
   readonly property string repoUrl: "https://github.com/itscallssh/omarchy-paperplanes"
   function inviteText(n) {
+    var p = person(n)
+    if (p && p.state === "old")
+      return strings.t("invite.update").split("%1").join(user || "").split("%2").join("omarchy plugin update io.github.itscallssh.paperplanes --yes && omarchy restart shell")
     return strings.t("invite.text").split("%1").join(user || "").split("%2").join("omarchy plugin add " + repoUrl + " --enable")
   }
   function copyInvite(n) {
@@ -907,25 +953,11 @@ Item {
     }
   }
 
-  // the keyboard really reaches the sheet and the quick throw, or they close
-  FocusGuard {
-    id: composerGuard
-    wanted: root.composerOpen && !composer.folding
-    active: composer.windowActive
-    onGaveUp: root.composerOpen = false
-  }
-  FocusGuard {
-    id: quickGuard
-    wanted: root.quickOpen
-    active: quickThrow.windowActive
-    onGaveUp: root.quickOpen = false
-  }
-
   // the sheet you write on
   PanelWindow {
     id: composerWindow
     screen: root.targetScreen
-    visible: composerGuard.mapped
+    visible: true
     color: "transparent"
     mask: root.composerOpen || composer.folding ? composerFull : noInput
     Region { id: composerFull; item: composer }
@@ -949,7 +981,7 @@ Item {
   PanelWindow {
     id: quickWindow
     screen: root.targetScreen
-    visible: quickGuard.mapped
+    visible: true
     color: "transparent"
     mask: root.quickOpen ? quickFull : noInput
     Region { id: quickFull; item: quickThrow }

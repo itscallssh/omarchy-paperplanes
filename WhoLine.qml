@@ -22,8 +22,9 @@ Item {
   readonly property string state: info ? info.state : ""
   // no card on their GitHub: they haven't got Paper Planes (or the name is a
   // typo of a friend who hasn't). Either way, an invite is the next step.
-  readonly property bool needsInvite: state === "noplanes" || state === "nouser"
-  readonly property bool blocked: state === "nouser" || state === "noplanes"
+  // an older Paper Planes: the same button copies how to update instead
+  readonly property bool needsInvite: state === "noplanes" || state === "nouser" || state === "old"
+  readonly property bool blocked: state === "nouser" || state === "noplanes" || state === "old"
 
   visible: valid && state !== ""
   // on a narrow sheet the invite button goes under the words
@@ -96,7 +97,7 @@ Item {
       id: inviteLabel
       anchors.centerIn: parent
       textFormat: Text.PlainText
-      text: root.svc ? root.svc.strings.t(invite.copied ? "who.copied" : "who.invite") : ""
+      text: root.svc ? root.svc.strings.t(invite.copied ? "who.copied" : (root.state === "old" ? "who.update" : "who.invite")) : ""
       color: invite.copied ? "white" : root.buttonText
       font.family: Style.font.family
       font.pixelSize: Style.font.caption

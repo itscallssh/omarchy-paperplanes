@@ -72,7 +72,7 @@ Item {
   }
   readonly property string toName: toField.text.trim().replace(/^@/, "")
   readonly property var toInfo: svc && svc.validName(toName) ? svc.person(toName) : null
-  readonly property bool toBlocked: !!toInfo && (toInfo.state === "nouser" || toInfo.state === "noplanes")
+  readonly property bool toBlocked: !!toInfo && (toInfo.state === "nouser" || toInfo.state === "noplanes" || toInfo.state === "old")
   Timer {
     id: lookupDelay
     interval: 450
@@ -491,13 +491,15 @@ Item {
         else if (a === "open") s.openLogin()
         else if (a === "copy") s.copyCode()
         else if (a === "cancel") s.cancelLogin()
+        else if (a === "install") s.installMissing()
       }
       readonly property var actions: {
         var st = step
         if (st === "signin") return [["login", "setup.signIn"]]
         if (st === "starting") return [["cancel", "setup.cancel"]]
         if (st === "code") return [["open", "setup.openAgain"], ["copy", "setup.copyCode"], ["cancel", "setup.cancel"]]
-        if (st === "error" || st === "offline" || st === "missing") return [["retry", "setup.retry"]]
+        if (st === "missing") return root.svc && root.svc.installing ? [["retry", "setup.retry"]] : [["install", "setup.install"], ["retry", "setup.retry"]]
+        if (st === "error" || st === "offline") return [["retry", "setup.retry"]]
         return []
       }
       Keys.onReturnPressed: if (actions.length) act(actions[0][0])
@@ -614,7 +616,7 @@ Item {
           if (st === "starting") return setupPage.t("setup.starting")
           if (st === "error") return setupPage.t("setup.error." + s.loginError)
           if (st === "offline") return setupPage.t("setup.error.offline")
-          if (st === "missing") return setupPage.t("setup.missing").split("%tool").join(s.missingTool)
+          if (st === "missing") return setupPage.t(s.installing ? "setup.installing" : "setup.missing").split("%tool").join(s.missingTool)
           return ""
         }
       }

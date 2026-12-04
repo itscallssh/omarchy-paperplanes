@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # bash test/planes.test.sh — sign in, cards, seal, sign, open and refuse.
-# Needs age, ssh-keygen, jq, curl and python3. No network: GitHub is a small
+# Needs only what every Omarchy has: openssl, jq, curl, gzip (and python3
+# for the stand-in). No network: GitHub is a small
 # local stand-in (test/mockgithub.py) and the relay is never reached.
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
@@ -39,7 +40,7 @@ nope grep -q gho_ <<<"$out"; ok "device sign-in: code, then done; the token is n
 
 as alice2 login --device > /dev/null
 [[ "$(count alice)" == 1 ]]; ok "a second computer updates the one card, no duplicate"
-k1="$(cut -d' ' -f1,2 "$tmp/alice1/omarchy/paperplanes/key.pub")"; k2="$(cut -d' ' -f1,2 "$tmp/alice2/omarchy/paperplanes/key.pub")"
+k1="$(cat "$tmp/alice1/omarchy/paperplanes/plane.pub")"; k2="$(cat "$tmp/alice2/omarchy/paperplanes/plane.pub")"
 ctl _user zed
 card="$(as zed who alice >/dev/null; cat "$(cardfile zed alice)")"
 [[ "$(jq -r '.keys | length' <<<"$card")" == 2 && "$(jq -r '.keys[0]' <<<"$card")" == "$k2" && "$(jq -r '.keys[1]' <<<"$card")" == "$k1" ]]
@@ -77,8 +78,8 @@ ctl _user dave
 [[ "$(as bob who dave)" == noplanes ]]; ok "who: noplanes"
 [[ "$(as bob who nobody-here)" == nouser ]]; ok "who: nouser"
 [[ "$(as bob who 'a;b')" == nouser ]]
-mallory_key="$(cut -d' ' -f1,2 "$tmp/carol/omarchy/paperplanes/key.pub")"
-forged() { jq -nc --arg u "$1" --arg k "$mallory_key" '{app:"paperplanes", v:2, user:$u, keys:[$k], seen:1}'; }
+mallory_key="$(cat "$tmp/carol/omarchy/paperplanes/plane.pub")"
+forged() { jq -nc --arg u "$1" --arg k "$mallory_key" '{app:"paperplanes", v:3, user:$u, keys:[$k], seen:1}'; }
 # (listed under eve's name, so only the owner check can catch it)
 ctl _inject "$(jq -nc --arg c "$(forged eve)" '{list_for:"eve", owner:"mallory", content:$c}')"
 [[ "$(as bob who eve)" == noplanes ]]; ok "a card in a gist someone else owns is rejected"
@@ -89,25 +90,29 @@ ctl _inject "$(jq -nc --arg c "$(forged alice)" '{list_for:"gina", owner:"gina",
 # every other way a card can be wrong: each one is refused outright
 inject_card() { ctl _user "$1"; ctl _inject "$(jq -nc --arg u "$1" --arg c "$2" '{list_for:$u, owner:$u, content:$c}')"; }
 good_key="$mallory_key"
-other_key="$(cut -d' ' -f1,2 "$tmp/bob/omarchy/paperplanes/key.pub")"
-inject_card wrongapp "$(jq -nc --arg k "$good_key" '{app:"notplanes", v:2, user:"wrongapp", keys:[$k]}')"
+other_key="$(cat "$tmp/bob/omarchy/paperplanes/plane.pub")"
+inject_card wrongapp "$(jq -nc --arg k "$good_key" '{app:"notplanes", v:3, user:"wrongapp", keys:[$k]}')"
 [[ "$(as bob who wrongapp)" == noplanes ]]; ok "a card for another app is rejected"
-inject_card wrongv "$(jq -nc --arg k "$good_key" '{app:"paperplanes", v:1, user:"wrongv", keys:[$k]}')"
+inject_card wrongv "$(jq -nc --arg k "$good_key" '{app:"paperplanes", v:9, user:"wrongv", keys:[$k]}')"
 [[ "$(as bob who wrongv)" == noplanes ]]; ok "a card with the wrong version field is rejected"
-inject_card rsakey "$(jq -nc --arg k "$good_key" '{app:"paperplanes", v:2, user:"rsakey", keys:[$k, "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7"]}')"
-[[ "$(as bob who rsakey)" == noplanes ]]; ok "a card with a non-ed25519 key is rejected whole"
-inject_card comment "$(jq -nc --arg k "$good_key me@laptop" '{app:"paperplanes", v:2, user:"comment", keys:[$k]}')"
+inject_card rsakey "$(jq -nc --arg k "$good_key" '{app:"paperplanes", v:3, user:"rsakey", keys:[$k, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"]}')"
+[[ "$(as bob who rsakey)" == noplanes ]]; ok "a card with any other kind of key is rejected whole"
+inject_card oldcard "$(jq -nc '{app:"paperplanes", v:2, user:"oldcard", keys:["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"]}')"
+[[ "$(as bob who oldcard)" == old ]]
+printf "%s" '{"text":"hi"}' > "$tmp/hi.json"
+[[ "$(as bob pack bob oldcard "$tmp/hi.json" 2>&1 >/dev/null)" == old ]]; ok "a 2.x card says: has it, needs to update (and nothing is sealed to it)"
+inject_card comment "$(jq -nc --arg k "$good_key me@laptop" '{app:"paperplanes", v:3, user:"comment", keys:[$k]}')"
 [[ "$(as bob who comment)" == noplanes ]]; ok "a key with anything after it is rejected"
-nine="$(for i in $(seq 9); do ssh-keygen -q -t ed25519 -N "" -f "$tmp/k$i" </dev/null >/dev/null; cut -d' ' -f1,2 "$tmp/k$i.pub"; done | jq -Rsc 'split("\n") | map(select(length > 0))')"
-inject_card toomany "$(jq -nc --argjson k "$nine" '{app:"paperplanes", v:2, user:"toomany", keys:$k}')"
+nine="$(for i in $(seq 9); do printf 'pp3 %s %s\n' "$(openssl rand -base64 32)" "$(openssl rand -base64 32)"; done | jq -Rsc 'split("\n") | map(select(length > 0))')"
+inject_card toomany "$(jq -nc --argjson k "$nine" '{app:"paperplanes", v:3, user:"toomany", keys:$k}')"
 [[ "$(as bob who toomany)" == noplanes ]]; ok "a card with more than 8 keys is rejected"
-inject_card eight "$(jq -nc --argjson k "$nine" '{app:"paperplanes", v:2, user:"eight", keys:$k[0:8]}')"
+inject_card eight "$(jq -nc --argjson k "$nine" '{app:"paperplanes", v:3, user:"eight", keys:$k[0:8]}')"
 [[ "$(as bob who eight | cut -d' ' -f1)" == yes ]]; ok "8 keys is fine"
-inject_card nokeys "$(jq -nc '{app:"paperplanes", v:2, user:"nokeys", keys:[]}')"
+inject_card nokeys "$(jq -nc '{app:"paperplanes", v:3, user:"nokeys", keys:[]}')"
 [[ "$(as bob who nokeys)" == noplanes ]]; ok "a card with no keys is rejected"
-inject_card badjson '{"app":"paperplanes","v":2,"user":"badjson","keys":["'"$good_key"'"]'
+inject_card badjson '{"app":"paperplanes","v":3,"user":"badjson","keys":["'"$good_key"'"]'
 [[ "$(as bob who badjson)" == noplanes ]]; ok "malformed card JSON is rejected"
-inject_card badseen "$(jq -nc --arg k "$good_key" '{app:"paperplanes", v:2, user:"badseen", keys:[$k], seen:"yesterday"}')"
+inject_card badseen "$(jq -nc --arg k "$good_key" '{app:"paperplanes", v:3, user:"badseen", keys:[$k], seen:"yesterday"}')"
 [[ "$(as bob who badseen)" == noplanes ]]; ok "a card with odd fields is rejected"
 printf '%s' '{"text":"hi"}' > "$tmp/hi.json"
 for u in wrongapp rsakey toomany badjson; do nope as carol pack carol "$u" "$tmp/hi.json"; done; ok "and nothing is ever sealed to one"
@@ -130,6 +135,16 @@ out="$(printf '%s' "$sealed" | as bob unpack bob)"
 [[ "$(jq -r .event <<<"$out")" == plane && "$(jq -r .from <<<"$out")" == alice ]]
 [[ "$(jq -r .text <<<"$out")" == "سلام <img src=x> hi" && "$(jq -r .paper <<<"$out")" == rose && "$(jq -r .stamp <<<"$out")" == kiss ]]
 ok "seal and verify round trip, stamp included"
+# anything changed in transit is refused before it is unzipped or read
+tamper() { jq -c "$1" <<<"$(base64 -d <<<"$2")" | base64 -w0; }
+s2="$(as alice1 pack alice bob "$tmp/n.json")"
+[[ -z "$(tamper '.c |= (.[0:10] + (if .[10:11] == "A" then "B" else "A" end) + .[11:])' "$s2" | as bob unpack bob || true)" ]]
+[[ -z "$(tamper '.t |= ("0" + .[1:])' "$s2" | as bob unpack bob || true)" ]]
+[[ -z "$(tamper '.w[0].w |= ("A" + .[1:])' "$s2" | as bob unpack bob || true)" ]]
+[[ -z "$(tamper '.iv |= ("00" + .[2:])' "$s2" | as bob unpack bob || true)" ]]
+[[ -z "$(printf 'not a plane' | as bob unpack bob || true)" ]]; ok "a changed body, tag, wrap or iv is refused"
+[[ "$(printf '%s' "$s2" | as bob unpack bob | jq -r .from)" == alice ]]; ok "and the untouched plane still opens"
+nope grep -q "BEGIN" <<<"$(base64 -d <<<"$s2")"; ok "no key material travels with a plane"
 out2="$(as alice2 pack alice bob "$tmp/n.json" | as bob unpack bob)"
 [[ "$(jq -r .from <<<"$out2")" == alice ]]; ok "a plane from her other computer verifies too"
 printf '%s' '{"text":"x","stamp":"<b>KISS</b>"}' > "$tmp/s.json"
@@ -227,7 +242,7 @@ as alice1 logout > /dev/null; as alice3 logout > /dev/null
 
 # ---- nothing leaks, everything private
 st="$tmp/bob/omarchy/paperplanes"
-[[ "$(stat -c %a "$st")" == 700 && "$(stat -c %a "$st/key")" == 600 && "$(stat -c %a "$st/auth.json")" == 600 && "$(stat -c %a "$st/token")" == 600 ]]
+[[ "$(stat -c %a "$st")" == 700 && "$(stat -c %a "$st/plane.sign")" == 600 && "$(stat -c %a "$st/plane.box")" == 600 && "$(stat -c %a "$st/auth.json")" == 600 && "$(stat -c %a "$st/token")" == 600 ]]
 for f in "$st"/cards/*.json "$st/published"; do [[ "$(stat -c %a "$f")" == 600 ]]; done; ok "state folder 700, every file in it 600"
 tok="$(cat "$st/token")"
 [[ -z "$(grep -rlF "$tok" "$tmp" --exclude=token 2>/dev/null || true)" ]]; ok "the token is nowhere but its own file"

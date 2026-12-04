@@ -12,7 +12,7 @@
   "error.sign": "Couldn't sign the plane with this computer's key.",
   "error.seal": "Couldn't seal the plane for @%name.",
   "error.badnote": "Couldn't fold that note.",
-  "error.missing": "Paper Planes needs %tool. Install it with: sudo pacman -S %tool",
+  "error.missing": "Paper Planes can't find %tool on this computer.",
   "error.failed": "The plane didn't leave. Try throwing it again.",
   "setup.title": "Paper Planes",
   "setup.intro": "Friends throw planes at your GitHub name. Sign in with GitHub once and you're ready.",
@@ -29,7 +29,7 @@
   "setup.retry": "Try again",
   "setup.migrate": "Paper Planes now signs in with GitHub instead of an SSH key. Sign in once and you're set. You can delete the old \"Paper Planes\" key from your GitHub SSH keys.",
   "setup.revoked": "GitHub no longer accepts this computer's sign-in. Sign in again to keep catching planes.",
-  "setup.missing": "Paper Planes needs %tool. Install it with: sudo pacman -S %tool",
+  "setup.missing": "Paper Planes needs %tool to seal and sign notes. Install it here, it takes a moment.",
   "setup.error.expired": "The code ran out before it was approved. Sign in again for a fresh one.",
   "setup.error.denied": "The sign-in was turned down on GitHub. Try again and press Authorize.",
   "setup.error.offline": "Couldn't reach GitHub. Check your connection and try again.",
@@ -104,5 +104,11 @@
   "notify.action.open": "Open it",
   "note.block": "Block",
   "note.newKey": "Signed with a key @%1 hasn't used with you before. Maybe a new computer, maybe not them. Check with them if it matters.",
-  "notify.newKey": "From a key they haven't used before."
+  "notify.newKey": "From a key they haven't used before.",
+  "setup.install": "Install",
+  "setup.installing": "Installing %tool in the terminal. This page carries on by itself once it's done.",
+  "who.old": "@%1 has an older Paper Planes that can't catch this one. Ask them to update.",
+  "error.old": "@%name has an older Paper Planes. Ask them to update, then throw again.",
+  "who.update": "Copy update",
+  "invite.update": "Update Paper Planes so I can throw you a plane ✈ (from @%1):\n%2"
 }

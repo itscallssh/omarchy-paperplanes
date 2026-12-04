@@ -13,7 +13,7 @@ omarchy plugin add https://github.com/itscallssh/omarchy-paperplanes --enable
 omarchy bar put io.github.itscallssh.paperplanes --section right
 ```
 
-It needs `age`, `jq`, `curl` and `ssh-keygen` (`sudo pacman -S age` if you don't have it), and a GitHub account.
+Nothing else to install: it uses only what every Omarchy already has (`openssl`, `jq`, `curl`). All you need is a GitHub account. Open it from the bar and sign in.
 
 ## Update
 
@@ -70,9 +70,9 @@ The person you throw to needs Paper Planes too (the quick throw tells you when t
 ## How it works, and what it can see
 
 - **Signing in.** Your identity is your GitHub name, proved by a GitHub sign-in. GitHub's device sign-in asks for gist permission only; if you use the GitHub CLI, its existing sign-in is borrowed, and Paper Planes only ever uses it for gists. The token stays in `~/.local/state/omarchy/paperplanes/token`, readable only by you, and is never put on a command line or in a log. With the GitHub CLI, its sign-in is read when needed and never copied. Paper Planes never touches your repositories or SSH keys.
-- **Your card.** Each computer makes its own plane key in `~/.local/state/omarchy/paperplanes/`. Its public half goes in a public gist of yours called `paperplanes.json`, with your other computers' keys (up to eight), the Paper Planes version, and when you were last around (refreshed once a day while it runs). That one gist is the whole public footprint, and it's how friends see you have Paper Planes.
+- **Your card.** Each computer makes its own pair of plane keys in `~/.local/state/omarchy/paperplanes/` (Ed25519 to sign, X25519 to be sealed to). Their public halves go in a public gist of yours called `paperplanes.json`, with your other computers' keys (up to eight), the Paper Planes version, and when you were last around (refreshed once a day while it runs). That one gist is the whole public footprint, and it's how friends see you have Paper Planes.
 - **Who has it.** Your computer reads the other person's public gists and accepts a card only if it's a gist they own (checked twice: in the list and when it's opened through GitHub's API), naming them. Whether they're online right now is a sealed, signed knock their computer answers; nothing about that is public. Name suggestions come from GitHub's user search, and pictures from github.com.
-- **Planes.** A plane is **signed** with your plane key and **sealed with age to the keys on the recipient's card**. Only their computers can open it, and theirs check the signature against the keys on *your* card, so nobody can throw a plane in your name.
+- **Planes.** A plane is **signed** with your plane key and **sealed to the keys on the recipient's card**. Only their computers can open it, and theirs check the signature against the keys on *your* card, so nobody can throw a plane in your name.
 - Sealed planes go two ways at once, and the first to arrive wins: as a comment on the recipient's `paperplanes.json` gist, through GitHub's API, and through [ntfy.sh](https://ntfy.sh), a public relay, on a topic derived from the recipient's name. GitHub's API stays reachable on filtered networks where the relay doesn't, so planes get through without a VPN.
 - Both routes only ever carry ciphertext. The gist comment does show, publicly, that the sender wrote to you and when, until the recipient's computer takes it in and deletes it (seconds, when they're online). The relay sees a topic and the time, never who sent it.
 - A plane that can't get out right now waits on your computer and goes by itself when the connection is back (for up to a day). The plane on screen leaves at once either way.
@@ -81,13 +81,14 @@ The person you throw to needs Paper Planes too (the quick throw tells you when t
 
 ## Trust and safety
 
-- **Only the recipient can read a plane.** It is sealed with age to the keys on their card. GitHub, the ntfy relay and anyone reading the gist comment see ciphertext.
-- **Every plane is signed.** The signature (ed25519, `ssh-keygen -Y`) must match a key on the sender's own card, or the plane is dropped. Replays and planes older than 3 days are dropped too.
+- **Only the recipient can read a plane.** It is sealed to the keys on their card: a one-time X25519 key agreement with each of their computers, HKDF-SHA256, then AES-256-CTR with an HMAC-SHA256 tag over everything (encrypt-then-MAC). A plane that has been changed in any way is refused before it is unzipped or read. GitHub, the ntfy relay and anyone reading the gist comment see ciphertext.
+- **Every plane is signed.** The signature (Ed25519, over the note and a version label) must match a key on the sender's own card, or the plane is dropped. Replays and planes older than 3 days are dropped too.
 - **Keys are pinned.** The first key a sender reaches you with is remembered. A plane signed by a key you have not seen from them before still arrives, with a red line saying so: maybe a new computer, maybe not them.
 - **Block anyone.** Open one of their planes and press Block, or run `planes block NAME` (`planes unblock NAME` to undo). Their planes, pings and receipts are dropped before anything is looked up, and they get no answer back.
 - **Friends only.** `planes allow NAME...` lets only those names through; `planes allow off` opens up again.
 - **No floods.** At most 30 planes an hour are accepted from any one sender.
 - **What is not hidden.** Who sent a plane to whom, and when, is visible on the recipient's public gist until their listener takes the comment (usually seconds). The trust root is GitHub: someone who takes over a GitHub account can publish keys for it, which is what the new-key warning is for.
+- **Coming from 2.x?** Update and you're done: your computer makes its new keys and updates your card by itself. Friends still on 2.x show as "has an older Paper Planes", with a button that copies the update command for them.
 - **The token** only has the `gist` scope, sits in a 600 file in `~/.local/state/omarchy/paperplanes`, and never goes on a command line or into a log. Like every Omarchy plugin, Paper Planes runs inside the shell without a sandbox, so read the code before you install it.
 
 ## Remove
