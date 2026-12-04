@@ -150,6 +150,7 @@ rm -rf ~/.local/state/omarchy/paperplanes
 ```bash
 node test/flight.test.js      # the flight lands where it should, on the floor
 node test/ink.test.js         # the rubber stamps
+node test/qml.test.js         # no QML file declares a name twice (it would not load)
 bash test/planes.test.sh      # sign-in, cards, sealing, signing and refusing, against a local stand-in for GitHub (needs python3)
 ```
 

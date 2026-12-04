@@ -131,7 +131,6 @@ Item {
   // how this computer is signed in: "device" (Paper Planes' own gist-only
   // sign-in) or "gh" (the GitHub CLI's, borrowed)
   property string authVia: "device"
-  readonly property string repoUrl: "https://github.com/itscallssh/omarchy-paperplanes"
   readonly property string safetyUrl: repoUrl + "#is-it-safe-check-it-yourself-in-two-minutes"
   // GitHub's page for this sign-in, with its Revoke button
   function openAccess() {
