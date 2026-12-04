@@ -225,6 +225,21 @@ for _ in $(seq 30); do [[ "$(curl -fsS "$base/_comments/bob" | jq -r .count)" ==
 as carol send carol bob "$tmp/m.json" >/dev/null
 sleep 6
 [[ "$(grep -c '"plane"' "$listen_out")" == 2 ]]; ok "a second plane arrives too, each once"
+# where GitHub won't let bob take carol's comment away, carol's side does
+curl -fsS "$base/_strict/1" >/dev/null
+sent3="$(as carol send carol bob "$tmp/m.json")"
+for _ in $(seq 60); do [[ "$(grep -c '"plane"' "$listen_out")" == 3 ]] && break; sleep 0.2; done
+[[ "$(grep -c '"plane"' "$listen_out")" == 3 ]]; ok "a third plane arrives while only authors may delete"
+sleep 1
+[[ "$(curl -fsS "$base/_comments/bob" | jq -r .count)" == 1 ]]
+grep -q . "$tmp/bob/omarchy/paperplanes/nodelete"; ok "bob's side notes it can't take it away, and stops asking"
+as carol tidy >/dev/null
+[[ "$(curl -fsS "$base/_comments/bob" | jq -r .count)" == 1 ]]; ok "carol leaves it there while it hasn't landed"
+printf '%s\n' "${sent3#sent }" >> "$tmp/carol/omarchy/paperplanes/landed"
+as carol tidy >/dev/null
+[[ "$(curl -fsS "$base/_comments/bob" | jq -r .count)" == 0 ]]; ok "and takes it away once it has landed"
+nope grep -q "${sent3#sent }" "$tmp/carol/omarchy/paperplanes/posted"; ok "and forgets it"
+curl -fsS "$base/_strict/0" >/dev/null
 kill $lp 2>/dev/null; wait $lp 2>/dev/null || true
 sleep 0.3
 nope pgrep -f "^bash $here/planes listen bob"; ok "the listener leaves nothing running when stopped"

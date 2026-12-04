@@ -61,9 +61,16 @@ git log -1 --format=%s | planes to tobi
 
 - Planes that land for you rest along the bottom of the screen. An unread one carries a red seal. Point at one to see who sent it; click to open it.
 - On an open note: **Throw one back**, **Keep** (it folds back up and returns to its spot), or **Let it go**.
-- **Right-click** the bar icon to open the newest plane waiting for you. **Middle-click** opens the full sheet.
+- **Right-click** the bar icon to open the newest plane waiting for you.
 - You get a notification when a plane is coming in for you, when yours lands on their desktop, and when they open it. Receipts are sealed and signed like planes, so they can't be faked.
 - The bar icon shows what's happening: not set up, offline, sending, still in the air, landed (green dot), opened, or planes waiting for you (red seal with a count).
+
+**Your letters.** **Middle-click** the bar icon (or press **Ctrl+L** in the quick throw) to open your letters: everyone you've written with, newest conversation first, and the whole conversation with each of them on the papers it was written on.
+
+- Your own planes show how far they got: waiting to go, in the air, landed, opened, or couldn't be delivered.
+- A plane still resting on your desk says **On your desk · Open**; that opens it the proper way, receipt and all.
+- **Add friend** keeps someone at the top of the list and first among the names in the quick throw, even before you've written. **Full sheet** writes to them on the full sheet, and the box at the bottom writes back straight from the conversation (**Enter** throws, **Shift+Enter** for a new line).
+- **Clear** forgets a conversation (press it twice). Letters are kept on this computer only, in `~/.local/state/omarchy/paperplanes/history.json` (the newest 1,000), and never leave it.
 
 The person you throw to needs Paper Planes too (the quick throw tells you when they don't). Planes are held for 12 hours, so one thrown while they're away lands when they come back. Signed in on several computers? Planes land on all of them, and any of them can throw.
 
@@ -74,7 +81,7 @@ The person you throw to needs Paper Planes too (the quick throw tells you when t
 - **Who has it.** Your computer reads the other person's public gists and accepts a card only if it's a gist they own (checked twice: in the list and when it's opened through GitHub's API), naming them. Whether they're online right now is a sealed, signed knock their computer answers; nothing about that is public. Name suggestions come from GitHub's user search, and pictures from github.com.
 - **Planes.** A plane is **signed** with your plane key and **sealed to the keys on the recipient's card**. Only their computers can open it, and theirs check the signature against the keys on *your* card, so nobody can throw a plane in your name.
 - Sealed planes go two ways at once, and the first to arrive wins: as a comment on the recipient's `paperplanes.json` gist, through GitHub's API, and through [ntfy.sh](https://ntfy.sh), a public relay, on a topic derived from the recipient's name. GitHub's API stays reachable on filtered networks where the relay doesn't, so planes get through without a VPN.
-- Both routes only ever carry ciphertext. The gist comment does show, publicly, that the sender wrote to you and when, until the recipient's computer takes it in and deletes it (seconds, when they're online). The relay sees a topic and the time, never who sent it.
+- Both routes only ever carry ciphertext. The gist comment does show, publicly, that the sender wrote to you and when, until it's taken away: the recipient's computer deletes it once it's in, and since GitHub may only let a comment's author delete it, the sender's computer also takes its own comments away (a plane once it has landed, a receipt after a day, an online knock after ten minutes, anything after three days). `planes tidy` does that by hand. The relay sees a topic and the time, never who sent it.
 - A plane that can't get out right now waits on your computer and goes by itself when the connection is back (for up to a day). The plane on screen leaves at once either way.
 - While you're set up, the plugin asks GitHub every few seconds whether your gist has a new comment (a free question when nothing changed) and keeps one quiet connection open to ntfy.sh. Nothing else runs in the background, and nothing runs at all until you set it up.
 - Notes are plain text, up to 1,500 characters. Nothing in a plane is ever run, and names are checked against GitHub's rules before they are used anywhere.

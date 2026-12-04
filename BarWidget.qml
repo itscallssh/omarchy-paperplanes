@@ -7,7 +7,7 @@ import qs.Ui
 // one coming in, ones waiting for you to open, one you are sending, one
 // still in the air, and the moment yours lands or is opened.
 // Click for the quick throw (@name, a line, Enter); right-click to open the
-// newest plane waiting for you. `omarchy-shell shell toggle <id>` (Super+Shift+P
+// newest plane waiting for you; middle-click for your letters. `omarchy-shell shell toggle <id>` (Super+Shift+P
 // once bound) opens the quick throw from anywhere.
 BarWidget {
   id: root
@@ -23,9 +23,9 @@ BarWidget {
   onServiceChanged: if (service && service.configure) service.configure(settings)
 
   // the shell's summon/toggle route
-  readonly property bool opened: !!service && (service.quickOpen || service.composerOpen)
+  readonly property bool opened: !!service && (service.quickOpen || service.composerOpen || service.lettersOpen)
   function open() { if (service) service.quick() }
-  function close() { if (service) { service.closeQuick(); service.closeComposer() } }
+  function close() { if (service) { service.closeQuick(); service.closeComposer(); service.closeLetters() } }
 
   readonly property string barState: service ? service.barState : "setup"
   readonly property int unread: service ? service.unreadCount : 0
@@ -82,7 +82,8 @@ BarWidget {
         if (list.length) root.service.read(list[list.length - 1].id, true)
         else root.service.compose("")
       } else if (mouseButton === Qt.MiddleButton) {
-        root.service.compose("")
+        if (root.service.lettersOpen) root.service.closeLetters()
+        else root.service.letters("")
       } else if (root.service.quickOpen) {
         root.service.closeQuick()
       } else {

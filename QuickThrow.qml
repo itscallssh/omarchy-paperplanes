@@ -198,6 +198,7 @@ Item {
           root.expand(root.svc && root.svc.validName(root.parsed.name) ? root.parsed.name : "", root.parsed.text); event.accepted = true
         } else if (enter) { root.go(); event.accepted = true }
         else if (event.key === Qt.Key_Escape) { root.dismissed(); event.accepted = true }
+        else if (event.key === Qt.Key_L && (event.modifiers & Qt.ControlModifier)) { root.svc.letters(root.svc.validName(root.parsed.name) ? root.parsed.name : ""); event.accepted = true }
         else if (event.key === Qt.Key_Tab && root.picking && root.svc.suggestions.length) { root.complete(root.svc.suggestions[root.pick]); event.accepted = true }
         else if (event.key === Qt.Key_Down && root.picking) { root.pick = Math.min(root.pick + 1, root.svc.suggestions.length - 1); event.accepted = true }
         else if (event.key === Qt.Key_Up && root.picking) { root.pick = Math.max(0, root.pick - 1); event.accepted = true }
@@ -337,7 +338,7 @@ Item {
       anchors.centerIn: parent
       spacing: 16
       Repeater {
-        model: [["Enter", "key.throw"], ["Tab", "key.complete"], ["\u21E7 Enter", "key.full"], ["Esc", "key.close"]]
+        model: [["Enter", "key.throw"], ["Tab", "key.complete"], ["\u21E7 Enter", "key.full"], ["Ctrl L", "key.letters"], ["Esc", "key.close"]]
         Row {
           required property var modelData
           spacing: 6

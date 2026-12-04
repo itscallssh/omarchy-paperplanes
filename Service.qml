@@ -44,6 +44,7 @@ Item {
   // gist permission. The helper keeps the token; this side never sees it.
   property string user: ""
   property var friends: []          // the names you have thrown to, newest first
+  property var pinned: []           // friends you added yourself, in the order you added them
   property string paper: "airmail"
   // checking | signedout | linked | offline | missing
   property string linkState: "checking"
@@ -141,6 +142,24 @@ Item {
     saveConfig()
   }
 
+  // ---- friends you keep: they come first everywhere a name is picked
+  function isFriend(n) {
+    n = String(n || "").toLowerCase()
+    for (var i = 0; i < pinned.length; i++) if (String(pinned[i]).toLowerCase() === n) return true
+    return false
+  }
+  function addFriend(n) {
+    n = String(n || "").trim().replace(/^@/, "")
+    if (!validName(n) || isFriend(n) || n.toLowerCase() === String(user).toLowerCase()) return
+    pinned = pinned.concat([n]).slice(-100)
+    saveConfig()
+  }
+  function removeFriend(n) {
+    n = String(n || "").toLowerCase()
+    pinned = pinned.filter(function(f) { return String(f).toLowerCase() !== n })
+    saveConfig()
+  }
+
   FileView {
     id: configFile
     path: root.stateDir + "/config.json"
@@ -154,6 +173,7 @@ Item {
         if (Array.isArray(o.friends)) root.friends = o.friends.filter(root.validName).slice(0, 12)
         if (typeof o.paper === "string" && Flight.PAPERS[o.paper]) root.paper = o.paper
         if (Array.isArray(o.known)) root.known = o.known.filter(root.validName).slice(0, 200)
+        if (Array.isArray(o.pinned)) root.pinned = o.pinned.filter(root.validName).slice(0, 100)
       }
       root.configLoaded = true
       root.check()
@@ -162,7 +182,7 @@ Item {
   }
   // who you are lives with the helper (auth.json), not here
   function saveConfig() {
-    configFile.setText(JSON.stringify({ friends: friends, paper: paper, known: known }, null, 2) + "\n")
+    configFile.setText(JSON.stringify({ friends: friends, paper: paper, known: known, pinned: pinned }, null, 2) + "\n")
   }
 
   Process {
@@ -284,6 +304,7 @@ Item {
       var o = null
       try { o = JSON.parse(text()) } catch (e) { o = null }
       if (o && Array.isArray(o.resting)) root.resting = o.resting.map(root.sanePlane).filter(function(p) { return !!p }).slice(-root.maxResting)
+      root.adoptResting()
     }
   }
   function saveInbox() {
@@ -326,6 +347,7 @@ Item {
     var p = sanePlane(note)
     if (!p) return
     for (var i = 0; i < resting.length; i++) if (resting[i].id === p.id) return
+    remember({ id: p.id, dir: "in", who: p.from, ts: p.ts || Math.floor(Date.now() / 1000), text: p.text, paper: p.paper, stamp: p.stamp })
     arrivals = arrivals.concat([p])
     Qt.callLater(launchNext)
   }
@@ -408,6 +430,7 @@ Item {
 
   function compose(to) {
     quickOpen = false
+    lettersOpen = false
     composerTo = validName(to) ? to : ""
     sendState = ""
     sendError = ""
@@ -445,13 +468,13 @@ Item {
       try { o = JSON.parse(text()) } catch (e) { o = null }
       if (o && Array.isArray(o.queue)) root.outQueue = o.queue.filter(function(j) {
         return j && root.validName(j.to) && typeof j.text === "string" && j.text.trim() && Date.now() - Number(j.made || 0) < 86400000
-      }).map(function(j) { return { to: j.to, text: String(j.text).slice(0, 1500), paper: Flight.PAPERS[j.paper] ? j.paper : "airmail", stamp: Ink.valid(j.stamp) ? j.stamp : "", tries: 0, due: 0, made: Number(j.made) } }).slice(0, 50)
+      }).map(function(j) { return { to: j.to, text: String(j.text).slice(0, 1500), paper: Flight.PAPERS[j.paper] ? j.paper : "airmail", stamp: Ink.valid(j.stamp) ? j.stamp : "", tries: 0, due: 0, made: Number(j.made), lid: /^l[0-9a-f]{4,24}$/.test(String(j.lid)) ? j.lid : "" } }).slice(0, 50)
       Qt.callLater(root.pump)
     }
   }
   function saveQueue() {
     var all = sending ? [sending].concat(outQueue) : outQueue
-    queueFile.setText(JSON.stringify({ queue: all.map(function(j) { return { to: j.to, text: j.text, paper: j.paper, stamp: j.stamp, made: j.made } }) }) + "\n")
+    queueFile.setText(JSON.stringify({ queue: all.map(function(j) { return { to: j.to, text: j.text, paper: j.paper, stamp: j.stamp, made: j.made, lid: j.lid || "" } }) }) + "\n")
   }
 
   function send(to, text, paperName, stampName) {
@@ -461,7 +484,9 @@ Item {
     paper = Flight.PAPERS[paperName] ? paperName : "airmail"
     lastSentTo = to
     rememberFriend(to)
-    outQueue = outQueue.concat([{ to: to, text: String(text).slice(0, 1500), paper: paper, stamp: Ink.valid(stampName) ? stampName : "", tries: 0, due: 0, made: Date.now() }])
+    var lid = "l" + Date.now().toString(16) + Math.floor(Math.random() * 65536).toString(16)
+    outQueue = outQueue.concat([{ to: to, text: String(text).slice(0, 1500), paper: paper, stamp: Ink.valid(stampName) ? stampName : "", tries: 0, due: 0, made: Date.now(), lid: lid }])
+    remember({ id: lid, dir: "out", who: to, ts: Math.floor(Date.now() / 1000), text: String(text).slice(0, 1500), paper: paper, stamp: Ink.valid(stampName) ? stampName : "", state: "waiting" })
     sendState = "sending"
     sendError = ""
     saveQueue()
@@ -504,6 +529,7 @@ Item {
       if (code === 0) {
         var m = /^sent ([0-9a-f]{8,64})/.exec(String(sendOut.text || "").trim())
         if (m) root.recordSent(m[1], j.to)
+        root.historyState(j.lid, "flying", m ? m[1] : "")
         root.flash("sent")
       } else {
         var e = String(sendErr.text || "").trim().split("\n").pop()
@@ -518,6 +544,7 @@ Item {
           // say so once, the first time it has to wait
           if (j.tries === 2) root.notify(root.strings.t("notify.waiting.title").split("%1").join(j.to), root.strings.t("notify.waiting.body"), "waiting")
         } else {
+          root.historyState(j.lid, "failed", "")
           root.lastFailure = { to: j.to, text: j.text, paper: j.paper, stamp: j.stamp, why: e }
           root.notify(root.strings.t("notify.failed.title").split("%1").join(j.to), root.strings.t("error." + e.replace(/:.*/, "")).split("%name").join(j.to).split("%tool").join(e.replace(/^[a-z]+:?/, "")), "waiting")
         }
@@ -645,7 +672,7 @@ Item {
     suggestFor = prefix
     var low = prefix.toLowerCase()
     var local = []
-    var pool = friends.concat(known)
+    var pool = pinned.concat(friends, known)
     for (var i = 0; i < pool.length && local.length < 6; i++) {
       var n = String(pool[i])
       if ((!low || n.toLowerCase().indexOf(low) === 0) && local.indexOf(n) < 0) local.push(n)
@@ -721,10 +748,152 @@ Item {
     if (linkState !== "linked" && linkState !== "offline") { compose(""); return }
     sendState = ""
     sendError = ""
+    lettersOpen = false
     quickOpen = true
     if (!bindState) checkBind()
   }
   function closeQuick() { quickOpen = false }
+
+
+  // ---------------------------------------------------------------- letters
+
+  // Every plane you threw and caught, kept on this computer only, so you can
+  // read a conversation back: {id, dir: in | out, who, ts, text, paper, stamp,
+  // state (out only): waiting | flying | landed | opened | failed}
+  property var history: []
+  property int historyRev: 0
+  readonly property int maxHistory: 1000
+  FileView {
+    id: historyFile
+    path: root.stateDir + "/history.json"
+    atomicWrites: true
+    blockWrites: true
+    printErrors: false
+    onLoaded: {
+      var o = null
+      try { o = JSON.parse(text()) } catch (e) { o = null }
+      if (o && Array.isArray(o.letters)) {
+        var seen = {}
+        // anything that arrived before the file was read stays too
+        root.history = o.letters.map(root.saneLetter).concat(root.history).filter(function(x) {
+          if (!x || seen[x.id]) return false
+          seen[x.id] = true
+          return true
+        }).slice(-root.maxHistory)
+        root.historyRev++
+      }
+      root.historyLoaded = true
+      root.adoptResting()
+      root.saveHistory()
+    }
+    onLoadFailed: { root.historyLoaded = true; root.adoptResting(); if (root.history.length) root.saveHistory() }
+  }
+  property bool historyLoaded: false
+  // planes already on the desk from before there was a history belong in it
+  function adoptResting() {
+    if (!historyLoaded) return
+    for (var i = 0; i < resting.length; i++) {
+      var p = resting[i]
+      remember({ id: p.id, dir: "in", who: p.from, ts: p.ts, text: p.text, paper: p.paper, stamp: p.stamp })
+    }
+  }
+  function saneLetter(x) {
+    if (!x || typeof x !== "object" || !validName(x.who) || (x.dir !== "in" && x.dir !== "out")) return null
+    if (!/^([0-9a-f]{8,64}|l[0-9a-f]{4,24})$/.test(String(x.id))) return null
+    var ts = Number(x.ts)
+    return {
+      id: String(x.id), dir: x.dir, who: String(x.who),
+      ts: isFinite(ts) ? Math.max(0, Math.min(4e9, Math.floor(ts))) : 0,
+      text: String(x.text || "").slice(0, 1500),
+      paper: Flight.PAPERS[x.paper] ? x.paper : "airmail",
+      stamp: Ink.valid(x.stamp) ? x.stamp : "",
+      state: x.dir === "out" && ["waiting", "flying", "landed", "opened", "failed"].indexOf(x.state) >= 0 ? x.state : ""
+    }
+  }
+  function saveHistory() {
+    // never write over the file before it has been read
+    if (!historyLoaded) return
+    historyFile.setText(JSON.stringify({ letters: history }) + "\n")
+  }
+  function remember(x) {
+    x = saneLetter(x)
+    if (!x) return
+    for (var i = history.length - 1; i >= 0; i--) if (history[i].id === x.id) return
+    var next = history.concat([x])
+    if (next.length > maxHistory) next = next.slice(-maxHistory)
+    history = next
+    historyRev++
+    saveHistory()
+  }
+  // a letter you threw moves on: it got its real id, landed, was opened, or failed
+  function historyState(id, state, newId) {
+    if (!id) return
+    var rank = { waiting: 0, failed: 1, flying: 2, landed: 3, opened: 4 }
+    var hit = false
+    var next = history.map(function(x) {
+      if (x.dir !== "out" || x.id !== id) return x
+      if (rank[state] < rank[x.state] && state !== "failed") return x
+      hit = true
+      var y = {}
+      for (var k in x) y[k] = x[k]
+      y.state = state
+      if (newId && /^[0-9a-f]{8,64}$/.test(newId)) y.id = newId
+      return y
+    })
+    if (!hit) return
+    history = next
+    historyRev++
+    saveHistory()
+  }
+  // one line per person you've written with, newest conversation first
+  readonly property var threads: {
+    historyRev
+    var by = {}, order = []
+    for (var i = history.length - 1; i >= 0; i--) {
+      var x = history[i], k = x.who.toLowerCase()
+      if (!by[k]) { by[k] = { name: x.who, last: x, count: 0, unread: 0 }; order.push(k) }
+      by[k].count++
+    }
+    for (var r = 0; r < resting.length; r++) {
+      var t = by[resting[r].from.toLowerCase()]
+      if (t && !resting[r].opened) t.unread++
+    }
+    return order.map(function(k) { return by[k] })
+  }
+  function lettersWith(n) {
+    historyRev
+    n = String(n || "").toLowerCase()
+    return history.filter(function(x) { return x.who.toLowerCase() === n })
+  }
+  // still resting on your desk, so it can be opened the proper way
+  function onDesk(id) {
+    for (var i = 0; i < resting.length; i++) if (resting[i].id === id) return true
+    return false
+  }
+  function forgetThread(n) {
+    n = String(n || "").toLowerCase()
+    history = history.filter(function(x) { return x.who.toLowerCase() !== n })
+    historyRev++
+    saveHistory()
+  }
+
+  property bool lettersOpen: false
+  property string lettersWho: ""
+  function letters(n) {
+    quickOpen = false
+    composerOpen = false
+    openNote = null
+    lettersWho = validName(n) ? n : (threads.length ? threads[0].name : (pinned.length ? pinned[0] : ""))
+    lettersOpen = true
+  }
+  function closeLetters() { lettersOpen = false }
+  // a reply typed straight into the conversation
+  function replyFromLetters(to, text, x, y) {
+    if (!send(to, text, paper, "")) return false
+    lettersOpen = false
+    safeThrow(x, y, paper, to + ":" + Date.now())
+    return true
+  }
 
   // ---------------------------------------------------------------- receipts
 
@@ -759,6 +928,7 @@ Item {
     if (!hit) return
     sent = next
     sentFile.setText(JSON.stringify({ sent: sent }) + "\n")
+    historyState(o.ref, o.state, "")
     if (o.state === "landed") notify(strings.t("notify.landed.title").split("%1").join(hit.to), strings.t("notify.landed.body"), "landed")
     else notify(strings.t("notify.opened.title").split("%1").join(hit.to), strings.t("notify.opened.body"), "opened")
     flash(o.state)
@@ -865,6 +1035,7 @@ Item {
   function read(id, fromBar) {
     for (var i = 0; i < resting.length; i++) if (resting[i].id === id) {
       composerOpen = false
+      lettersOpen = false
       noteFromBar = !!fromBar
       openNote = resting[i]
       markOpened(id)
@@ -882,6 +1053,7 @@ Item {
     resting = resting.filter(function(p) { return p.from.toLowerCase() !== n || (openNote && openNote.id === p.id) })
     friends = friends.filter(function(f) { return String(f).toLowerCase() !== n })
     known = known.filter(function(f) { return String(f).toLowerCase() !== n })
+    pinned = pinned.filter(function(f) { return String(f).toLowerCase() !== n })
     saveConfig()
     saveInbox()
   }
@@ -1005,6 +1177,29 @@ Item {
       onThrown: function(x, y, paperName, seed) { root.quickOpen = false; root.safeThrow(x, y, paperName, seed) }
       onExpand: function(to, text) { root.quickOpen = false; root.compose(to); composer.prefill(text) }
       onDismissed: root.quickOpen = false
+    }
+  }
+
+  // your letters, person by person
+  PanelWindow {
+    id: lettersWindow
+    screen: root.targetScreen
+    visible: true
+    color: "transparent"
+    mask: root.lettersOpen ? lettersFull : noInput
+    Region { id: lettersFull; item: lettersView }
+    anchors { top: true; bottom: true; left: true; right: true }
+    exclusionMode: ExclusionMode.Ignore
+    WlrLayershell.namespace: "omarchy-paperplanes-letters"
+    WlrLayershell.layer: WlrLayer.Overlay
+    WlrLayershell.keyboardFocus: root.lettersOpen ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+
+    Letters {
+      id: lettersView
+      anchors.fill: parent
+      service: root
+      active: root.lettersOpen
+      onDismissed: root.lettersOpen = false
     }
   }
 

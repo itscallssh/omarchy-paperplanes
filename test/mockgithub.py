@@ -7,6 +7,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
 CLIENT_ID = "Ov23liYpVGDBTsqfRTVw"
+strict = [False]
 lock = threading.Lock()
 users = set()          # lowercase logins that exist
 tokens = {}            # token -> {"user": login, "scopes": "gist"}
@@ -84,6 +85,11 @@ class H(BaseHTTPRequestHandler):
                 g = gists.get(m.group(2))
                 if not g or m.group(3) not in g["files"]: return self.send(404, b"404")
                 return self.send(200, g["files"][m.group(3)].encode())
+            m = re.match(r"^/_strict/([01])$", p)
+            if m:
+                # like GitHub may be: only a comment's author can take it away
+                strict[0] = m.group(1) == "1"
+                return self.send(200, {"strict": strict[0]})
             m = re.match(r"^/_comments/([^/]+)$", p)
             if m:
                 n = sum(len(g.get("comments", [])) for g in gists.values() if g["owner"].lower() == m.group(1).lower())
@@ -174,6 +180,7 @@ class H(BaseHTTPRequestHandler):
                 c = next((c for c in cs if c["id"] == int(mc.group(2))), None)
                 if not g or not c: return self.send(404, {"message": "Not Found"})
                 if t["user"].lower() not in (g["owner"].lower(), c["user"].lower()): return self.send(404, {"message": "Not Found"})
+                if strict[0] and t["user"].lower() != c["user"].lower(): return self.send(403, {"message": "Must have admin rights"})
                 cs.remove(c)
                 self.send_response(204); self.end_headers(); return
         m = re.match(r"^/gists/([0-9a-f]+)$", path)

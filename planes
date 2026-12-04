@@ -745,8 +745,13 @@ post_gist() {   # post_gist RECIPIENT SEALED
     local tmp code; tmp="$(mktemp -d)"
     jq -n --rawfile s <(printf 'PP1:%s' "$2") '{body: $s}' > "$tmp/body"
     code="$(api POST "$API/gists/$gid/comments" "$tmp/resp" "$tmp/body")" || { rm -rf "$tmp"; return 1; }
+    if [[ "$code" == 201 ]]; then
+      # remember it: the sender tidies its own comments away later (see tidy_posted)
+      local cid; cid="$(jq -r '.id // ""' "$tmp/resp" 2>/dev/null)"
+      [[ "$cid" =~ ^[0-9]{1,20}$ ]] && printf '%s %s %s %s %s\n' "$gid" "$cid" "${POST_KIND:-plane}" "$(date +%s)" "${POST_REF:-x}" >> "$STATE/posted"
+      rm -rf "$tmp"; return 0
+    fi
     rm -rf "$tmp"
-    [[ "$code" == 201 ]] && return 0
     [[ "$code" == 404 || "$code" == 422 ]] || return 1   # card moved: look once more
   done
   return 1
@@ -779,6 +784,7 @@ cmd_send() {
   [[ -s "$KEY.sign" ]] || die "nokey" 2
   local sealed; sealed="$(pack "$me" "$to" "$file")" || exit $?
   [[ -n "$sealed" ]] || die "seal" 1
+  POST_KIND=plane POST_REF="$(head -n 1 "$STATE/.lastid" 2>/dev/null)"
   post "$to" "$sealed"
   printf 'sent %s\n' "$(head -n 1 "$STATE/.lastid" 2>/dev/null)"
 }
@@ -797,6 +803,7 @@ cmd_ack() {
   local sealed; sealed="$(pack "$me" "$to" "$tmpf")"; local rc=$?
   rm -f "$tmpf"
   (( rc == 0 )) && [[ -n "$sealed" ]] || die "seal" 1
+  POST_KIND=ack POST_REF="$ref"
   post "$to" "$sealed"
   echo "acked"
 }
@@ -836,6 +843,7 @@ cmd_ping() {
   local f; f="$(mktemp)"; echo '{"kind":"ping"}' > "$f"
   local sealed; sealed="$(pack "$me" "$to" "$f")"; local rc=$?; rm -f "$f"
   (( rc == 0 )) && [[ -n "$sealed" ]] || exit "$(( rc ? rc : 1 ))"
+  POST_KIND=ping POST_REF=x
   post "$to" "$sealed"
   printf 'pinged %s\n' "$(head -n 1 "$STATE/.lastid" 2>/dev/null)"
 }
@@ -848,6 +856,7 @@ pong() {   # pong ME TO REF, at most once every 20 s per sender
   local f; f="$(mktemp)"
   jq -nc --arg ref "$ref" '{kind: "pong", ref: $ref}' > "$f"
   local sealed; sealed="$(pack "$me" "$to" "$f")"; rm -f "$f"
+  POST_KIND=pong POST_REF="$ref"
   [[ -n "$sealed" ]] && post "$to" "$sealed"
 }
 
@@ -924,16 +933,40 @@ listen_relay() {   # listen_relay ME
   done
 }
 
+# What you posted on other people's cards is yours to take away again, so
+# nothing piles up there whether or not their side could delete it: a knock
+# after 10 minutes, a receipt after a day, a plane once it has landed (or
+# after 3 days, when it can no longer be caught anyway).
+tidy_posted() {
+  [[ -s "$STATE/posted" ]] || return 0
+  local now keep line gid cid kind ts ref limit code t
+  now="$(date +%s)"; keep="$(mktemp "$STATE/posted.XXXXXX")"; t="$(mktemp -d)"
+  while IFS=' ' read -r gid cid kind ts ref; do
+    [[ "$gid" =~ ^[0-9a-f]{20,40}$ && "$cid" =~ ^[0-9]{1,20}$ && "$ts" =~ ^[0-9]{1,12}$ ]] || continue
+    case "$kind" in ping|pong) limit=600 ;; ack) limit=86400 ;; *) limit=259200 ;; esac
+    if [[ "$kind" == plane && "$ref" =~ ^[0-9a-f]{8,64}$ ]] && grep -qxF "$ref" "$STATE/landed" 2>/dev/null; then limit=0; fi
+    if (( now - ts < limit )); then printf '%s %s %s %s %s\n' "$gid" "$cid" "$kind" "$ts" "$ref" >> "$keep"; continue; fi
+    code="$(api DELETE "$API/gists/$gid/comments/$cid" "$t/d" 2>/dev/null)" || code=000
+    # gone now, or already gone; anything else is tried again later, for a week at most
+    if [[ "$code" != 204 && "$code" != 404 ]] && (( now - ts < 604800 )); then
+      printf '%s %s %s %s %s\n' "$gid" "$cid" "$kind" "$ts" "$ref" >> "$keep"
+    fi
+  done < "$STATE/posted"
+  rm -rf "$t"
+  mv -f "$keep" "$STATE/posted"
+}
+
 # The mailbox is the comments on your own card gist. Asking "anything new?"
 # with the last answer's ETag costs nothing when nothing changed, so it is
 # asked every few seconds.
 listen_gist() {   # listen_gist ME
-  local me="$1" tmp wait=4 etag="" gid="" seen=" "
+  local me="$1" tmp wait=4 etag="" gid="" seen=" " page=1
   tmp="$(mktemp -d)"
   while :; do
     if ! card_fresh && (( $(age_of "$STATE/.republish") > 3600 )); then
       touch "$STATE/.republish"; publish >/dev/null 2>&1
     fi
+    if (( $(age_of "$STATE/.tidy") > 60 )); then touch "$STATE/.tidy"; ( tidy_posted >/dev/null 2>&1 & ); fi
     gid="$(head -n 1 "$STATE/mailbox" 2>/dev/null || true)"
     if [[ ! "$gid" =~ ^[0-9a-f]{20,40}$ ]]; then
       own_gist "$tmp" "$me" >/dev/null 2>&1
@@ -946,13 +979,18 @@ listen_gist() {   # listen_gist ME
     code="$("${CURL[@]}" -sS --max-time 20 -o "$tmp/c" -D "$tmp/c.h" -w '%{http_code}' \
       -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" -H "User-Agent: paperplanes/$VERSION" \
       -H @<(printf 'Authorization: Bearer %s\n' "$tok"; [[ -n "$etag" ]] && printf 'If-None-Match: %s\n' "$etag") \
-      "$API/gists/$gid/comments?per_page=100" 2>/dev/null)" || code=000
+      "$API/gists/$gid/comments?per_page=100&page=$page" 2>/dev/null)" || code=000
     case "$code" in
       304) echo "UP gist"; wait=4 ;;
       200)
         echo "UP gist"; wait=4
         etag="$(header "$tmp/c.h" etag)"
         [[ "$etag" =~ ^[[:print:]]{1,200}$ ]] || etag=""
+        # comments come oldest first, 100 to a page: the newest are on the last
+        # one, so that is the page to watch; an emptied later page sends us back
+        local last; last="$(header "$tmp/c.h" link | grep -o 'page=[0-9]*>; rel="last"' | grep -o '[0-9]*' | head -n 1)"
+        if [[ "$last" =~ ^[0-9]{1,4}$ ]] && (( last > page )); then page="$last"; etag=""; wait=0; fi
+        if (( page > 1 )) && [[ "$(jq -r 'length' "$tmp/c" 2>/dev/null)" == 0 ]]; then page=1; etag=""; wait=0; fi
         jq -r '.[]? | select(type == "object") | select((.id | type) == "number") | select((.body // "" | type) == "string")
                | select(.body | startswith("PP1:")) | "\(.id) \(.body)"' "$tmp/c" 2>/dev/null \
         | while IFS=' ' read -r cid body; do
@@ -960,7 +998,12 @@ listen_gist() {   # listen_gist ME
             if [[ "$seen" != *" $cid "* ]]; then
               [[ ${#body} -lt 65536 && "$body" =~ ^PP1:[A-Za-z0-9+/=]+$ ]] && printf '%s\n' "$body"
             fi
-            ( api DELETE "$API/gists/$gid/comments/$cid" "$tmp/d$cid" >/dev/null 2>&1; rm -f "$tmp/d$cid" "$tmp/d$cid.h" ) &
+            # take it away; when GitHub won't let us (it's someone else's comment), their
+            # side tidies it, and we stop asking
+            grep -qxF "$cid" "$STATE/nodelete" 2>/dev/null && continue
+            ( dc="$(api DELETE "$API/gists/$gid/comments/$cid" "$tmp/d$cid" 2>/dev/null)" || dc=000
+              [[ "$dc" == 403 ]] && printf '%s\n' "$cid" >> "$STATE/nodelete"
+              rm -f "$tmp/d$cid" "$tmp/d$cid.h" ) &
           done
         # ids just handed over, so a poll before the delete lands skips them
         seen=" $(jq -r '[.[]?.id | numbers] | map(tostring) | join(" ")' "$tmp/c" 2>/dev/null) "
@@ -991,6 +1034,11 @@ cmd_listen() {
       PP1:*)
         local note; note="$(unpack "$me" "${line#PP1:}")" || continue
         [[ -n "$note" ]] || continue
+        # a receipt for one of ours: the comment we left on their card can go
+        if [[ "$(jq -r '.event // ""' <<<"$note")" == ack ]]; then
+          jq -r '.ref // ""' <<<"$note" | grep -xE '[0-9a-f]{8,64}' >> "$STATE/landed" 2>/dev/null
+          tail -n 500 "$STATE/landed" > "$STATE/landed.tmp" 2>/dev/null && mv -f "$STATE/landed.tmp" "$STATE/landed"
+        fi
         # answer a knock only while it's fresh, not when catching up on old ones
         if [[ "$(jq -r .event <<<"$note")" == ping ]] && (( $(date +%s) - $(jq -r '.ts // 0' <<<"$note") < 120 )); then
           ( pong "$me" "$(jq -r .from <<<"$note")" "$(jq -r .id <<<"$note")" </dev/null >/dev/null 2>&1 & )
@@ -1021,7 +1069,8 @@ case "${1:-}" in
   block) cmd_block "${2:-}" ;;
   unblock) cmd_block "${2:-}" off ;;
   allow) shift; cmd_allow "$@" ;;
+  tidy) tidy_posted; echo ok ;;
   pack) pack "${2:-}" "${3:-}" "${4:-}" ;;      # for tests
   unpack) unpack "${2:-}" "$(cat)" ;;           # for tests
-  *) die "usage: planes login|logout|status|publish|who|find|ping|send|to|ack|bind|block|unblock|allow|listen" 2 ;;
+  *) die "usage: planes login|logout|status|publish|who|find|ping|send|to|ack|bind|block|unblock|allow|tidy|listen" 2 ;;
 esac
