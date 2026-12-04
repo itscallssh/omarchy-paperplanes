@@ -51,8 +51,10 @@ Item {
       showOut.restart()
     }
   }
-  // nothing is drawn while it's closed
-  visible: active || folding || shown > 0
+  // Closed, everything sits at opacity 0, which the renderer skips for free.
+  // Nothing here ever toggles visible: a Canvas that turns visible paints
+  // itself again (the airmail sheet, its grain and shadow, every stamp chip),
+  // and on a real screen that froze the opening for a couple of seconds.
   NumberAnimation { id: showOut; target: root; property: "shown"; to: 0; duration: Style.duration(160); easing.type: Easing.OutCubic }
   function focusFirst() {
     if (!ready) setupPage.forceActiveFocus()
@@ -63,7 +65,9 @@ Item {
   onWindowActiveChanged: if (windowActive && active) Qt.callLater(focusFirst)
   // signed in while the sheet is open: straight on to writing
   onReadyChanged: if (active) Qt.callLater(focusFirst)
-  NumberAnimation { id: showIn; target: root; property: "shown"; from: 0; to: 1; duration: Style.duration(220); easing.type: Easing.OutCubic }
+  NumberAnimation { id: showIn; target: root; property: "shown"; from: 0; to: 1; duration: Style.duration(300); easing.type: Easing.OutQuint }
+  // the sheet rises into place as it fades in
+  readonly property real rise: (1 - shown) * Math.round(height * 0.03)
 
   // the quick throw hands over what you'd typed
   function prefill(text) {
@@ -143,12 +147,11 @@ Item {
     // it stays over the folding dart for a moment, so the airmail sheet
     // turns into the plane rather than swapping for it
     z: 1
-    visible: opacity > 0.01
     opacity: root.shown * Math.max(0, 1 - root.fold / 0.16)
-    scale: 0.97 + 0.03 * root.shown
+    scale: 0.98 + 0.02 * root.shown
+    transform: Translate { y: root.rise }
     renderStrategy: Canvas.Cooperative
-    // a hidden or sizeless Canvas drops its paint, so ask again as it settles
-    onVisibleChanged: if (visible) Qt.callLater(requestPaint)
+    // painted once, and again only when the paper or the size changes
     onWidthChanged: Qt.callLater(requestPaint)
     onHeightChanged: Qt.callLater(requestPaint)
     onAvailableChanged: if (available) Qt.callLater(requestPaint)
@@ -196,7 +199,8 @@ Item {
     height: root.sheetH * 0.86
     z: 2
     opacity: root.shown * Math.max(0, 1 - root.fold * 3.5)
-    visible: opacity > 0.01
+    enabled: opacity > 0.5
+    transform: Translate { y: root.rise }
     scale: sheet.scale * (1 - 0.12 * Math.min(1, root.fold * 3.5))
 
     // ---- writing

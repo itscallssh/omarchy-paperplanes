@@ -483,26 +483,32 @@ function paintSheet(ctx, x, y, w, h, paper, seed, creased) {
   var curl = Math.min(w, h) * 0.06          // the lifted bottom-right corner
   var dark = name === "night"
 
-  function outline() {
+  function outline(e, dy) {
+    e = e || 0; dy = dy || 0
+    var x0 = x - e, y0 = y - e + dy, x1 = x + w + e, y1 = y + h + e + dy
     ctx.beginPath()
-    ctx.moveTo(x, y)
-    ctx.lineTo(x + w, y)
-    ctx.lineTo(x + w, y + h - curl)
-    ctx.quadraticCurveTo(x + w - curl * 0.15, y + h - curl * 0.15, x + w - curl, y + h)
-    ctx.quadraticCurveTo(x + w * 0.5, y + h + h * 0.004, x, y + h)
+    ctx.moveTo(x0, y0)
+    ctx.lineTo(x1, y0)
+    ctx.lineTo(x1, y1 - curl)
+    ctx.quadraticCurveTo(x1 - curl * 0.15, y1 - curl * 0.15, x1 - curl, y1)
+    ctx.quadraticCurveTo((x0 + x1) * 0.5, y1 + h * 0.004, x0, y1)
     ctx.closePath()
   }
 
   ctx.save()
-  // a wide soft shadow and a tight contact shadow
-  ctx.shadowColor = "rgba(0,0,0,0.28)"
-  ctx.shadowBlur = Math.max(14, w * 0.09)
-  ctx.shadowOffsetY = Math.max(6, w * 0.03)
+  // A wide soft shadow and a tight contact shadow, built from a few faint
+  // stacked layers. Canvas's own shadowBlur blurs the whole canvas on the CPU
+  // and took seconds on a real screen; this takes a few fills.
+  var base = Math.min(w, h * 0.72)
+  var blur = Math.max(14, base * 0.09), drop = Math.max(6, base * 0.03)
+  for (var sl = 7; sl >= 1; sl--) {
+    var f = sl / 7
+    ctx.fillStyle = "rgba(0,0,0," + (0.05 * (1 - f * 0.55)).toFixed(3) + ")"
+    outline(blur * 0.55 * f - blur * 0.12, drop * (0.45 + 0.55 * f)); ctx.fill()
+  }
+  ctx.fillStyle = "rgba(0,0,0,0.12)"; outline(0.8, 1.2); ctx.fill()
+  ctx.fillStyle = "rgba(0,0,0,0.10)"; outline(0.3, 0.5); ctx.fill()
   ctx.fillStyle = rgba(col, 1)
-  outline(); ctx.fill()
-  ctx.shadowColor = "rgba(0,0,0,0.22)"
-  ctx.shadowBlur = 3
-  ctx.shadowOffsetY = 1
   outline(); ctx.fill()
   ctx.restore()
 
