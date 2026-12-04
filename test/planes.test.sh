@@ -148,6 +148,24 @@ touch "$(cardfile bob alice)"   # bob looked at her card just now, before alice3
 age_cache bob alice
 [[ "$(printf '%s' "$late" | as bob unpack bob | jq -r .from)" == alice ]]; ok "an unknown key earns one fresh look at the sender's card"
 
+# ---- trust: pinned keys, block list, friends-only, rate limit
+[[ "$(jq -r .trust <<<"$out")" == first && "$(jq -r .trust <<<"$out2")" == new ]]; ok "the first key from a sender is pinned, another is marked new"
+[[ "$(as alice1 pack alice bob "$tmp/n.json" | as bob unpack bob | jq -r .trust)" == known ]]; ok "a pinned key is known"
+[[ "$(as bob block Alice)" == ok ]]
+[[ -z "$(as alice1 pack alice bob "$tmp/n.json" | as bob unpack bob || true)" ]]; ok "a blocked sender is dropped"
+as bob unblock alice >/dev/null
+[[ "$(as alice1 pack alice bob "$tmp/n.json" | as bob unpack bob | jq -r .from)" == alice ]]; ok "and comes back when unblocked"
+as bob allow carol dave >/dev/null
+[[ -z "$(as alice1 pack alice bob "$tmp/n.json" | as bob unpack bob || true)" ]]; ok "friends-only drops anyone not on the list"
+as bob allow alice >/dev/null
+[[ "$(as alice1 pack alice bob "$tmp/n.json" | as bob unpack bob | jq -r .from)" == alice ]]; ok "and lets friends through"
+as bob allow off >/dev/null
+nope as bob block "bad name"
+rf="$tmp/bob/omarchy/paperplanes/rate/alice"; now="$(date +%s)"
+for _ in $(seq 30); do echo "$now"; done > "$rf"
+[[ -z "$(as alice1 pack alice bob "$tmp/n.json" | as bob unpack bob || true)" ]]; ok "more than 30 planes an hour from one sender are dropped"
+: > "$rf"
+
 # receipts, replays, forgeries
 ref="$(jq -r .id <<<"$out")"
 jq -nc --arg ref "$ref" '{kind:"ack", ref:$ref, state:"landed"}' > "$tmp/ack.json"

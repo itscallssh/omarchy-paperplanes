@@ -72,12 +72,23 @@ The person you throw to needs Paper Planes too (the quick throw tells you when t
 - **Signing in.** Your identity is your GitHub name, proved by a GitHub sign-in. GitHub's device sign-in asks for gist permission only; if you use the GitHub CLI, its existing sign-in is borrowed, and Paper Planes only ever uses it for gists. The token stays in `~/.local/state/omarchy/paperplanes/token`, readable only by you, and is never put on a command line or in a log. With the GitHub CLI, its sign-in is read when needed and never copied. Paper Planes never touches your repositories or SSH keys.
 - **Your card.** Each computer makes its own plane key in `~/.local/state/omarchy/paperplanes/`. Its public half goes in a public gist of yours called `paperplanes.json`, with your other computers' keys (up to eight), the Paper Planes version, and when you were last around (refreshed once a day while it runs). That one gist is the whole public footprint, and it's how friends see you have Paper Planes.
 - **Who has it.** Your computer reads the other person's public gists and accepts a card only if it's a gist they own (checked twice: in the list and when it's opened through GitHub's API), naming them. Whether they're online right now is a sealed, signed knock their computer answers; nothing about that is public. Name suggestions come from GitHub's user search, and pictures from github.com.
-- **Planes.** A plane is **signed** with your plane key and **sealed with [age](https://age-encryption.org) to the keys on the recipient's card**. Only their computers can open it, and theirs check the signature against the keys on *your* card, so nobody can throw a plane in your name.
+- **Planes.** A plane is **signed** with your plane key and **sealed with age to the keys on the recipient's card**. Only their computers can open it, and theirs check the signature against the keys on *your* card, so nobody can throw a plane in your name.
 - Sealed planes go two ways at once, and the first to arrive wins: as a comment on the recipient's `paperplanes.json` gist, through GitHub's API, and through [ntfy.sh](https://ntfy.sh), a public relay, on a topic derived from the recipient's name. GitHub's API stays reachable on filtered networks where the relay doesn't, so planes get through without a VPN.
 - Both routes only ever carry ciphertext. The gist comment does show, publicly, that the sender wrote to you and when, until the recipient's computer takes it in and deletes it (seconds, when they're online). The relay sees a topic and the time, never who sent it.
 - A plane that can't get out right now waits on your computer and goes by itself when the connection is back (for up to a day). The plane on screen leaves at once either way.
 - While you're set up, the plugin asks GitHub every few seconds whether your gist has a new comment (a free question when nothing changed) and keeps one quiet connection open to ntfy.sh. Nothing else runs in the background, and nothing runs at all until you set it up.
 - Notes are plain text, up to 1,500 characters. Nothing in a plane is ever run, and names are checked against GitHub's rules before they are used anywhere.
+
+## Trust and safety
+
+- **Only the recipient can read a plane.** It is sealed with age to the keys on their card. GitHub, the ntfy relay and anyone reading the gist comment see ciphertext.
+- **Every plane is signed.** The signature (ed25519, `ssh-keygen -Y`) must match a key on the sender's own card, or the plane is dropped. Replays and planes older than 3 days are dropped too.
+- **Keys are pinned.** The first key a sender reaches you with is remembered. A plane signed by a key you have not seen from them before still arrives, with a red line saying so: maybe a new computer, maybe not them.
+- **Block anyone.** Open one of their planes and press Block, or run `planes block NAME` (`planes unblock NAME` to undo). Their planes, pings and receipts are dropped before anything is looked up, and they get no answer back.
+- **Friends only.** `planes allow NAME...` lets only those names through; `planes allow off` opens up again.
+- **No floods.** At most 30 planes an hour are accepted from any one sender.
+- **What is not hidden.** Who sent a plane to whom, and when, is visible on the recipient's public gist until their listener takes the comment (usually seconds). The trust root is GitHub: someone who takes over a GitHub account can publish keys for it, which is what the new-key warning is for.
+- **The token** only has the `gist` scope, sits in a 600 file in `~/.local/state/omarchy/paperplanes`, and never goes on a command line or into a log. Like every Omarchy plugin, Paper Planes runs inside the shell without a sandbox, so read the code before you install it.
 
 ## Remove
 

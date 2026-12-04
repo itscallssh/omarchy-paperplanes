@@ -510,13 +510,54 @@ pack() {
   { base64 -w0 "$tmp/note.json"; printf '\n'; cat "$tmp/note.json.sig"; } | gzip -9 | age -R "$tmp/recipients" 2>/dev/null | base64 -w0 || die "seal" 1
 }
 
-verify_from() {   # verify_from FROM NOTE SIG [fresh]
+verify_from() {   # verify_from FROM NOTE SIG [fresh]; prints the signing key's fingerprint
   local allowed; allowed="$(mktemp)"
   card_keys "$1" "${4:-}" 2>/dev/null | awk -v who="$(lower "$1")" '{print who, "namespaces=\"paperplanes@v1\"", $1, $2}' > "$allowed"
-  local rc=1
-  [[ -s "$allowed" ]] && ssh-keygen -Y verify -f "$allowed" -I "$(lower "$1")" -n "$NS" -s "$3" < "$2" >/dev/null 2>&1 && rc=0
+  local rc=1 out=""
+  [[ -s "$allowed" ]] && out="$(ssh-keygen -Y verify -f "$allowed" -I "$(lower "$1")" -n "$NS" -s "$3" < "$2" 2>/dev/null)" && rc=0
   rm -f "$allowed"
+  (( rc == 0 )) && grep -o 'SHA256:[A-Za-z0-9+/=]*' <<<"$out" | head -n 1
   return "$rc"
+}
+
+# --- trust: who may reach you, and whose keys you already know
+blocked() { grep -qxF "$(lower "$1")" "$STATE/blocked" 2>/dev/null; }
+# friends-only: when $STATE/allow exists, only the names in it get through
+allowed_sender() { [[ -f "$STATE/allow" ]] || return 0; grep -qxF "$(lower "$1")" "$STATE/allow" 2>/dev/null; }
+# at most 30 planes an hour from any one sender
+under_rate() {
+  local f="$STATE/rate/$(lower "$1")" now; now="$(date +%s)"
+  mkdir -p "$STATE/rate"
+  awk -v n="$now" '$1 > n - 3600' "$f" 2>/dev/null > "$f.tmp"; mv -f "$f.tmp" "$f"
+  (( $(wc -l < "$f") < 30 )) || return 1
+  printf '%s\n' "$now" >> "$f"
+}
+# Keys are pinned the first time a sender reaches you. A plane signed by a key
+# you have not seen from them before still arrives, marked, so you can tell.
+# prints "first", "known" or "new"
+pin_key() {   # pin_key FROM FINGERPRINT
+  local f="$STATE/pins/$(lower "$1")"
+  mkdir -p "$STATE/pins"
+  if [[ ! -s "$f" ]]; then printf '%s\n' "$2" > "$f"; echo first
+  elif grep -qxF "$2" "$f"; then echo known
+  else printf '%s\n' "$2" >> "$f"; echo new
+  fi
+}
+cmd_block() {   # cmd_block USER [off]
+  valid_user "$1" || die "baduser" 2
+  mkdir -p "$STATE"; touch "$STATE/blocked"
+  local u; u="$(lower "$1")"
+  grep -vxF "$u" "$STATE/blocked" > "$STATE/blocked.tmp" || true
+  [[ "${2:-}" == off ]] || printf '%s\n' "$u" >> "$STATE/blocked.tmp"
+  mv -f "$STATE/blocked.tmp" "$STATE/blocked"
+  echo ok
+}
+cmd_allow() {   # cmd_allow off | NAME... (friends-only from these names)
+  mkdir -p "$STATE"
+  if [[ "${1:-}" == off ]]; then rm -f "$STATE/allow"; echo ok; return; fi
+  local t; t="$(mktemp "$STATE/allow.XXXXXX")"
+  for u in "$@"; do valid_user "$u" && lower "$u" && echo; done | grep . > "$t" || true
+  mv -f "$t" "$STATE/allow"; echo ok
 }
 
 # Opens a sealed plane meant for me. Prints the note as JSON, or nothing.
@@ -533,6 +574,10 @@ unpack() {
   ts="$(jq -r '.ts // 0' "$tmp/note.json")"; id="$(jq -r '.id // ""' "$tmp/note.json")"
   valid_user "$from" || return 1
   [[ "$(lower "$to")" == "$(lower "$me")" ]] || return 1
+  # blocked and (in friends-only mode) unknown senders are dropped before any
+  # network lookup, and never get a pong or a receipt back
+  blocked "$from" && return 1
+  allowed_sender "$from" || return 1
   [[ "$id" =~ ^[0-9a-f]{8,64}$ ]] || return 1
   [[ "$ts" =~ ^[0-9]+$ ]] || return 1
   local now; now="$(date +%s)"
@@ -541,14 +586,18 @@ unpack() {
   # it must be signed by a key on the sender's own card; a key we haven't
   # seen yet (a computer they just added) earns one fresh look, at most once
   # a minute per sender
-  if ! verify_from "$from" "$tmp/note.json" "$tmp/note.sig"; then
+  local fp
+  if ! fp="$(verify_from "$from" "$tmp/note.json" "$tmp/note.sig")"; then
     local cache; cache="$STATE/cards/$(lower "$from").json"
     [[ -s "$cache" ]] && (( $(age_of "$cache") < 60 )) && return 1
-    verify_from "$from" "$tmp/note.json" "$tmp/note.sig" fresh || return 1
+    fp="$(verify_from "$from" "$tmp/note.json" "$tmp/note.sig" fresh)" || return 1
   fi
+  [[ -n "$fp" ]] || return 1
+  local kind; kind="$(jq -r '.kind // "note"' "$tmp/note.json")"
+  [[ "$kind" == note ]] && { under_rate "$from" || return 1; }
+  local trust; trust="$(pin_key "$from" "$fp")"
   printf '%s\n' "$id" >> "$STATE/seen"
   tail -n 500 "$STATE/seen" > "$STATE/seen.tmp" && mv "$STATE/seen.tmp" "$STATE/seen"
-  local kind; kind="$(jq -r '.kind // "note"' "$tmp/note.json")"
   if [[ "$kind" == "ping" ]]; then
     jq -c '{event: "ping", id, from, ts}' "$tmp/note.json"
   elif [[ "$kind" == "pong" ]]; then
@@ -557,7 +606,7 @@ unpack() {
     jq -c 'select((.ref | tostring | test("^[0-9a-f]{8,64}$")) and (.state == "landed" or .state == "opened"))
            | {event: "ack", id, from, ts, ref, state}' "$tmp/note.json"
   else
-    jq -c '{event: "plane", id, from, ts, text: ((.text // "") | tostring | .[0:1500]), paper: ((.paper // "airmail") | tostring | .[0:16]), stamp: ((.stamp // "") | tostring | if test("^[a-z]{1,16}$") then . else "" end)}' "$tmp/note.json"
+    jq -c --arg trust "$trust" '{event: "plane", id, from, ts, trust: $trust, text: ((.text // "") | tostring | .[0:1500]), paper: ((.paper // "airmail") | tostring | .[0:16]), stamp: ((.stamp // "") | tostring | if test("^[a-z]{1,16}$") then . else "" end)}' "$tmp/note.json"
   fi
 }
 
@@ -844,7 +893,10 @@ case "${1:-}" in
   ping) cmd_ping "${2:-}" "${3:-}" ;;
   to) shift; cmd_to "$@" ;;
   bind) cmd_bind "${2:-}" ;;
+  block) cmd_block "${2:-}" ;;
+  unblock) cmd_block "${2:-}" off ;;
+  allow) shift; cmd_allow "$@" ;;
   pack) pack "${2:-}" "${3:-}" "${4:-}" ;;      # for tests
   unpack) unpack "${2:-}" "$(cat)" ;;           # for tests
-  *) die "usage: planes login|logout|status|publish|who|find|ping|send|to|ack|bind|listen" 2 ;;
+  *) die "usage: planes login|logout|status|publish|who|find|ping|send|to|ack|bind|block|unblock|allow|listen" 2 ;;
 esac

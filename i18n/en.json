@@ -101,5 +101,8 @@
   "notify.waiting.title": "Your plane to @%1 is waiting",
   "notify.waiting.body": "There's no way out right now. It will keep trying by itself, and go the moment the connection is back.",
   "notify.failed.title": "Your plane to @%1 couldn't be delivered",
-  "notify.action.open": "Open it"
+  "notify.action.open": "Open it",
+  "note.block": "Block",
+  "note.newKey": "Signed with a key @%1 hasn't used with you before. Maybe a new computer, maybe not them. Check with them if it matters.",
+  "notify.newKey": "From a key they haven't used before."
 }

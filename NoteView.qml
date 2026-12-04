@@ -69,6 +69,9 @@ Item {
 
   function keep() { if (closing || !shownPlane) return; closing = true; pending = "keep"; foldBack.restart() }
   function reply() { if (closing || !shownPlane) return; closing = true; pending = "reply"; foldBack.restart() }
+  signal blockRequested(string from)
+  // never hear from them again: the plane drifts off like Let it go
+  function block() { if (closing || !shownPlane) return; blockRequested(shownPlane.from); release() }
   function release() { if (closing || !shownPlane) return; closing = true; drift.restart() }
   function finish() {
     var to = shownPlane ? shownPlane.from : ""
@@ -191,7 +194,7 @@ Item {
 
     Text {
       id: fromLine
-      width: parent.width
+      width: parent.width - blockLink.width - 12
       textFormat: Text.PlainText
       elide: Text.ElideRight
       text: root.shownPlane ? "@" + root.shownPlane.from : ""
@@ -199,6 +202,19 @@ Item {
       font.family: Style.font.family
       font.pixelSize: Style.font.subtitle + 6
       font.bold: true
+    }
+    // quiet, in the corner: never hear from them again
+    Text {
+      id: blockLink
+      anchors.right: parent.right
+      anchors.verticalCenter: fromLine.verticalCenter
+      textFormat: Text.PlainText
+      text: root.svc ? root.svc.strings.t("note.block") : ""
+      color: Qt.rgba(root.ink.r, root.ink.g, root.ink.b, blockArea.containsMouse ? 0.85 : 0.4)
+      font.family: Style.font.family
+      font.pixelSize: Style.font.caption + 1
+      font.underline: blockArea.containsMouse
+      MouseArea { id: blockArea; anchors.fill: parent; anchors.margins: -6; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.block() }
     }
     Text {
       id: whenLine
@@ -211,9 +227,25 @@ Item {
       font.pixelSize: Style.font.caption + 1
     }
 
+    // a key this sender has never signed with before: maybe a new computer,
+    // maybe not them
+    Text {
+      id: trustLine
+      anchors.top: whenLine.bottom
+      anchors.topMargin: visible ? 6 : 0
+      width: parent.width
+      visible: !!root.shownPlane && root.shownPlane.trust === "new"
+      height: visible ? implicitHeight : 0
+      textFormat: Text.PlainText
+      wrapMode: Text.Wrap
+      text: root.svc && root.shownPlane ? root.svc.strings.t("note.newKey").split("%1").join(root.shownPlane.from) : ""
+      color: "#b3261e"
+      font.family: Style.font.family
+      font.pixelSize: Style.font.caption + 1
+    }
     Flickable {
       id: flick
-      anchors.top: whenLine.bottom
+      anchors.top: trustLine.bottom
       anchors.topMargin: 18
       anchors.bottom: buttons.top
       anchors.bottomMargin: root.stampName ? stampMark.height * 0.7 + 8 : 14
@@ -281,6 +313,7 @@ Item {
               var a = parent.modelData[0]
               if (a === "reply") root.reply()
               else if (a === "keep") root.keep()
+              else if (a === "block") root.block()
               else root.release()
             }
           }

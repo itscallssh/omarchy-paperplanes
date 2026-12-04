@@ -259,7 +259,8 @@ Item {
       stamp: Ink.valid(p.stamp) ? p.stamp : "",
       x: num(p.x, 0, 100000, 400),
       pose: pose ? { pitch: num(pose.pitch, -1, 1, -0.05), yaw: num(pose.yaw, -2, 2, 0), roll: num(pose.roll, -1, 1, 0.2), dir: pose.dir < 0 ? -1 : 1, depth: 1 } : { pitch: -0.05, yaw: 0.3, roll: 0.2, dir: 1, depth: 1 },
-      opened: p.opened === true
+      opened: p.opened === true,
+      trust: ["first", "known", "new"].indexOf(p.trust) >= 0 ? p.trust : ""
     }
   }
 
@@ -293,7 +294,7 @@ Item {
     var plan = Flight.plan({ width: screenW, height: screenH, groundY: floorY, landAt: p.x, seed: p.id, size: 150 })
     p.x = plan.rest.x
     p.pose = { pitch: plan.rest.pitch, yaw: plan.rest.yaw, roll: plan.rest.roll, dir: plan.rest.dir, depth: 1 }
-    notify(strings.t("notify.incoming.title").split("%1").join(p.from), excerpt(p.text), "incoming", p.id)
+    notify(strings.t("notify.incoming.title").split("%1").join(p.from), (p.trust === "new" ? strings.t("notify.newKey") + "\n" : "") + excerpt(p.text), "incoming", p.id)
     if (reduceMotion) { land(p); return }
     flying = { plane: p, plan: plan }
   }
@@ -821,6 +822,27 @@ Item {
     }
   }
   function closeNote() { openNote = null }
+  // the helper drops their planes from now on, before they are even checked;
+  // what is already on your desk from them goes too
+  function block(name) {
+    if (!validName(name)) return
+    var n = String(name).toLowerCase()
+    blockQueue = blockQueue.concat([n])
+    pumpBlock()
+    resting = resting.filter(function(p) { return p.from.toLowerCase() !== n || (openNote && openNote.id === p.id) })
+    friends = friends.filter(function(f) { return String(f).toLowerCase() !== n })
+    known = known.filter(function(f) { return String(f).toLowerCase() !== n })
+    saveConfig()
+    saveInbox()
+  }
+  property var blockQueue: []
+  function pumpBlock() {
+    if (blockProc.running || !blockQueue.length) return
+    blockProc.command = ["bash", helper, "block", blockQueue[0]]
+    blockQueue = blockQueue.slice(1)
+    blockProc.running = true
+  }
+  Process { id: blockProc; onExited: Qt.callLater(root.pumpBlock) }
   property var hoverNote: null
 
   // ---------------------------------------------------------------- windows
@@ -958,6 +980,7 @@ Item {
       floorY: root.floorY
       onReplyRequested: function(to) { root.closeNote(); root.compose(to) }
       onLetGo: function(id) { root.letGo(id) }
+      onBlockRequested: function(from) { root.block(from) }
       onClosed: root.closeNote()
     }
   }
