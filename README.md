@@ -6,6 +6,40 @@ It glides across their screen, swoops, floats, touches down at the foot of their
 
 ![A plane opened on the desktop](preview.png)
 
+## Is it safe? Check it yourself in two minutes
+
+Paper Planes is a small open-source plugin (MIT): plain text files you can read, about 6,000 lines in total, no compiled programs, and no code is ever downloaded or run from the network. You don't have to take our word for anything below; each point comes with a way to check it.
+
+**It can't touch your code, your repositories or your password.**
+It asks GitHub for one permission: **gist**. GitHub's own sign-in page shows that before you press Authorize, and you type your password on github.com, never in Paper Planes. With gist permission an app can read and write gists and nothing else: no repositories, no email, no SSH keys, no settings.
+(If you already use the GitHub CLI, Paper Planes borrows its sign-in instead of asking again. That sign-in usually holds more permissions, but Paper Planes only calls the gist, user and user-search endpoints with it; run `planes login --device` if you'd rather give it its own gist-only sign-in.)
+*Check:* github.com/settings/applications lists "Paper Planes" with the permissions it holds. Press **Revoke** there and it loses access at once.
+
+**It only talks to three places.**
+`api.github.com` and `github.com` (your card, sign-in, pictures) and `ntfy.sh` (a public relay that only ever carries sealed planes). Every request is HTTPS only.
+*Check:*
+```bash
+cd ~/.config/omarchy/plugins/io.github.itscallssh.paperplanes
+grep -rhoE 'https?://[a-z0-9.-]+' --exclude-dir=test --exclude='*.md' --exclude='*.svg' --exclude='*.png' . | sort -u
+```
+You'll see those three, plus `http://127.0.0.1`, which only the tests use for a fake GitHub.
+
+**There's nothing hidden in it.**
+*Check:* every file except the preview picture is text:
+```bash
+find . -type f ! -name '*.png' -exec file {} + | grep -v text   # prints nothing
+```
+
+**It only writes in two folders.**
+The plugin folder and `~/.local/state/omarchy/paperplanes` (your sign-in, your plane keys, your letters). It runs no services, no cron jobs and nothing at startup outside the Omarchy shell. It never asks for root, with one exception you start yourself: if `jq`, `curl`, `openssl` or `gzip` were missing, an **Install** button opens a terminal running Omarchy's package installer, so you see the command and type the password there.
+
+**Your letters are private.**
+Planes are end-to-end encrypted and signed (details under "Trust and safety"). Not GitHub, not the relay, not us: only the person you wrote to can read them. We run no server and collect nothing.
+
+**Leaving takes one minute.** See "Remove": it deletes your card, your sign-in and every file it made.
+
+If something here doesn't match the code, please open an issue. That's a bug.
+
 ## Install
 
 ```bash
