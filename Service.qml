@@ -907,11 +907,25 @@ Item {
     }
   }
 
+  // the keyboard really reaches the sheet and the quick throw, or they close
+  FocusGuard {
+    id: composerGuard
+    wanted: root.composerOpen && !composer.folding
+    active: composer.windowActive
+    onGaveUp: root.composerOpen = false
+  }
+  FocusGuard {
+    id: quickGuard
+    wanted: root.quickOpen
+    active: quickThrow.windowActive
+    onGaveUp: root.quickOpen = false
+  }
+
   // the sheet you write on
   PanelWindow {
     id: composerWindow
     screen: root.targetScreen
-    visible: true
+    visible: composerGuard.mapped
     color: "transparent"
     mask: root.composerOpen || composer.folding ? composerFull : noInput
     Region { id: composerFull; item: composer }
@@ -935,7 +949,7 @@ Item {
   PanelWindow {
     id: quickWindow
     screen: root.targetScreen
-    visible: true
+    visible: quickGuard.mapped
     color: "transparent"
     mask: root.quickOpen ? quickFull : noInput
     Region { id: quickFull; item: quickThrow }

@@ -51,6 +51,12 @@ Item {
       Qt.callLater(function() { input.forceActiveFocus() })
     }
   }
+  // the keyboard can arrive after the strip has opened
+  readonly property bool windowActive: Window.active
+  onWindowActiveChanged: if (windowActive && active) input.forceActiveFocus()
+  // Esc closes it whatever has focus inside
+  Keys.onEscapePressed: function(event) { root.dismissed(); event.accepted = true }
+
   NumberAnimation { id: showIn; target: root; property: "shown"; from: 0; to: 1; duration: Style.duration(260); easing.type: Easing.OutCubic }
 
   // worked out here rather than read from picking, which may not have caught up yet

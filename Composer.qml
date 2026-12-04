@@ -51,6 +51,9 @@ Item {
     if (!ready) setupPage.forceActiveFocus()
     else (toField.text ? body : toField).forceActiveFocus()
   }
+  // the keyboard can arrive after the sheet has opened
+  readonly property bool windowActive: Window.active
+  onWindowActiveChanged: if (windowActive && active) Qt.callLater(focusFirst)
   // signed in while the sheet is open: straight on to writing
   onReadyChanged: if (active) Qt.callLater(focusFirst)
   NumberAnimation { id: showIn; target: root; property: "shown"; from: 0; to: 1; duration: Style.duration(220); easing.type: Easing.OutCubic }

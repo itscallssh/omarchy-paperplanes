@@ -83,6 +83,8 @@ BarWidget {
         else root.service.compose("")
       } else if (mouseButton === Qt.MiddleButton) {
         root.service.compose("")
+      } else if (root.service.quickOpen) {
+        root.service.closeQuick()
       } else {
         root.service.quick()
       }
